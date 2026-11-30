@@ -425,9 +425,7 @@ final class AIShortcutController: NSObject, NSWindowDelegate {
     }
 
     private func makePanel() {
-        let panel = AIShortcutResultPanel(contentRect: NSRect(x: 0, y: 0, width: 680, height: 560),
-                                          styleMask: [.titled, .closable, .resizable],
-                                          backing: .buffered, defer: false)
+        let panel = AIShortcutResultPanel(chatFrame: NSRect(x: 0, y: 0, width: 680, height: 560))
         panel.closeAction = { [weak self] in self?.closePanel() }
         panel.copyAction = { [weak self] in self?.copyResult(nil) }
         panel.delegate = self
@@ -633,7 +631,11 @@ struct AIShortcutChatTranscript {
 }
 
 @MainActor
-private final class AIShortcutResultPanel: NSPanel {
+final class AIShortcutResultPanel: NSPanel {
+    convenience init(chatFrame: NSRect) {
+        self.init(contentRect: chatFrame, styleMask: [.borderless, .resizable], backing: .buffered, defer: false)
+    }
+
     var closeAction: (() -> Void)?
     var copyAction: (() -> Void)?
     override var canBecomeKey: Bool { true }
