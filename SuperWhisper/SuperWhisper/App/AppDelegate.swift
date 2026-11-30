@@ -12,6 +12,7 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMenuDele
 
     private var overlayPanel: OverlayPanel?
     private var hotkeyService: HotkeyService?
+    private var aiShortcutController: AIShortcutController?
     private var appState: AppStateManager?
     private var settingsService: SettingsService?
     private var audioService: AudioCaptureService?
@@ -66,6 +67,7 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMenuDele
             self?.handleHotkeyPressed()
         }
         hotkeyService?.register()
+        aiShortcutController = AIShortcutController(settings: settingsService)
 
         // Keep a just-connected mic (AirPods) from becoming the default input
         microphoneGuardService.start()
@@ -785,6 +787,7 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMenuDele
         }
 
         // Unregister hotkeys (M8)
+        aiShortcutController?.stop()
         hotkeyService?.unregister()
     }
 
