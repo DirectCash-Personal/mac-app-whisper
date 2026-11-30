@@ -11,6 +11,7 @@ struct SettingsWindow: View {
         case general = "General"
         case history = "History"
         case shortcuts = "Shortcuts"
+        case aiShortcuts = "Atalhos de IA"
         case about = "About"
 
         var icon: String {
@@ -18,6 +19,7 @@ struct SettingsWindow: View {
             case .general: return "gearshape.fill"
             case .history: return "clock.arrow.circlepath"
             case .shortcuts: return "keyboard"
+            case .aiShortcuts: return "sparkles"
             case .about: return "info.circle.fill"
             }
         }
@@ -54,6 +56,8 @@ struct SettingsWindow: View {
                     HistoryView()
                 case .shortcuts:
                     ShortcutSettingsView()
+                case .aiShortcuts:
+                    AIShortcutSettingsView()
                 case .about:
                     AboutView()
                 }
