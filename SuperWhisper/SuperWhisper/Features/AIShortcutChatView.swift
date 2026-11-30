@@ -75,7 +75,7 @@ struct AIShortcutChatView: View {
 
     var body: some View {
         VStack(spacing: 0) {
-            HStack(alignment: .top, spacing: 12) {
+            HStack(alignment: .top, spacing: 0) {
                 VStack(alignment: .leading, spacing: 3) {
                     Text(state.modelSummary)
                         .font(.system(size: 13, weight: .semibold))
@@ -84,16 +84,21 @@ struct AIShortcutChatView: View {
                         .foregroundStyle(.secondary)
                 }
                 .fixedSize(horizontal: false, vertical: true)
+                .padding(.vertical, 12)
+                .padding(.leading, 16)
                 .frame(maxWidth: .infinity, alignment: .leading)
                 .overlay(ChatWindowDragHandle().accessibilityHidden(true))
                 Button(action: state.onClose) {
                     Image(systemName: "xmark")
+                        .frame(width: 32, height: 32)
+                        .contentShape(Rectangle())
                 }
                 .buttonStyle(.plain)
+                .padding(.trailing, 6)
+                .padding(.top, 4)
                 .accessibilityLabel("Fechar chat")
                 .help("Fechar (Esc)")
             }
-            .padding(16)
 
             Divider().overlay(Color.white.opacity(0.08))
 
@@ -171,14 +176,14 @@ struct AIShortcutChatView: View {
                     guard state.canSend else { return }
                     state.onSend()
                 }
-                .frame(height: 76)
+                .frame(minHeight: AIShortcutComposerMetrics.minimumHeight)
                 .overlay(alignment: .topLeading) {
                     if state.draft.isEmpty {
                         Text("Pergunte sobre o resultado")
                             .font(.system(size: 14))
                             .foregroundStyle(.tertiary)
                             .padding(.horizontal, 5)
-                            .padding(.top, 5)
+                            .padding(.top, AIShortcutComposerMetrics.verticalInset)
                             .allowsHitTesting(false)
                     }
                 }
@@ -231,10 +236,24 @@ struct AIShortcutChatView: View {
 /// continue to receive their own mouse events.
 private struct ChatWindowDragHandle: NSViewRepresentable {
     final class DragSurface: NSView {
+        private var pointerOffset: NSPoint?
+
+        override var mouseDownCanMoveWindow: Bool { false }
         override func acceptsFirstMouse(for event: NSEvent?) -> Bool { true }
+
         override func mouseDown(with event: NSEvent) {
-            window?.performDrag(with: event)
+            guard let window else { return }
+            let pointer = window.convertPoint(toScreen: event.locationInWindow)
+            pointerOffset = NSPoint(x: pointer.x - window.frame.minX, y: pointer.y - window.frame.minY)
         }
+
+        override func mouseDragged(with event: NSEvent) {
+            guard let window, let pointerOffset else { return }
+            let pointer = window.convertPoint(toScreen: event.locationInWindow)
+            window.setFrameOrigin(NSPoint(x: pointer.x - pointerOffset.x, y: pointer.y - pointerOffset.y))
+        }
+
+        override func mouseUp(with event: NSEvent) { pointerOffset = nil }
     }
 
     func makeNSView(context: Context) -> DragSurface { DragSurface() }
@@ -269,6 +288,7 @@ private struct AIShortcutChatInput: NSViewRepresentable {
         scrollView.borderType = .noBorder
         scrollView.hasVerticalScroller = true
         scrollView.autohidesScrollers = true
+        scrollView.scrollerStyle = .overlay
 
         let textView = AIShortcutQuestionTextView()
         textView.drawsBackground = false
@@ -276,13 +296,14 @@ private struct AIShortcutChatInput: NSViewRepresentable {
         textView.isAutomaticQuoteSubstitutionEnabled = false
         textView.isAutomaticDashSubstitutionEnabled = false
         textView.font = .systemFont(ofSize: 14)
+        textView.textContainerInset = NSSize(width: 0, height: AIShortcutComposerMetrics.verticalInset)
         textView.textColor = .labelColor
         textView.insertionPointColor = .labelColor
         textView.isVerticallyResizable = true
         textView.isHorizontallyResizable = false
         textView.autoresizingMask = [.width]
         textView.textContainer?.widthTracksTextView = true
-        textView.minSize = NSSize(width: 0, height: 76)
+        textView.minSize = NSSize(width: 0, height: AIShortcutComposerMetrics.minimumHeight)
         textView.maxSize = NSSize(width: CGFloat.greatestFiniteMagnitude, height: CGFloat.greatestFiniteMagnitude)
         textView.textContainer?.containerSize = NSSize(width: 460, height: CGFloat.greatestFiniteMagnitude)
         textView.delegate = context.coordinator
@@ -294,12 +315,25 @@ private struct AIShortcutChatInput: NSViewRepresentable {
         return scrollView
     }
 
+    func sizeThatFits(_ proposal: ProposedViewSize, nsView scrollView: NSScrollView, context: Context) -> CGSize? {
+        let proposedWidth = AIShortcutComposerMetrics.layoutWidth(proposed: proposal.width, current: scrollView.bounds.width)
+        let contentHeight = AIShortcutComposerMetrics.contentHeight(text: text, width: proposedWidth)
+        scrollView.hasVerticalScroller = contentHeight > AIShortcutComposerMetrics.maximumHeight
+        scrollView.documentView?.setFrameSize(NSSize(width: proposedWidth, height: contentHeight))
+        return CGSize(width: proposedWidth, height: min(contentHeight, AIShortcutComposerMetrics.maximumHeight))
+    }
+
     func updateNSView(_ scrollView: NSScrollView, context: Context) {
         context.coordinator.parent = self
         guard let textView = scrollView.documentView as? AIShortcutQuestionTextView else { return }
         if textView.string != text {
             textView.string = text
+            if text.isEmpty {
+                scrollView.contentView.scroll(to: .zero)
+                scrollView.reflectScrolledClipView(scrollView.contentView)
+            }
         }
+        scrollView.invalidateIntrinsicContentSize()
         textView.onSubmit = onSubmit
         textView.isEditable = isEnabled
         textView.canTakeInitialFocus = isEnabled && !isSending
@@ -315,6 +349,35 @@ private struct AIShortcutChatInput: NSViewRepresentable {
             guard let textView = notification.object as? NSTextView else { return }
             parent.text = textView.string
         }
+    }
+}
+
+enum AIShortcutComposerMetrics {
+    static let verticalInset: CGFloat = 4
+    static let minimumHeight: CGFloat = 26
+    static let maximumHeight: CGFloat = 148
+
+    static func layoutWidth(proposed: CGFloat?, current: CGFloat) -> CGFloat {
+        let naturalWidth = current.isFinite && current > 0 && current < CGFloat(Float.greatestFiniteMagnitude) ? current : 460
+        guard let proposed, proposed.isFinite, proposed > 0, proposed < CGFloat(Float.greatestFiniteMagnitude) else {
+            return naturalWidth
+        }
+        return proposed
+    }
+
+    static func contentHeight(text: String, width: CGFloat) -> CGFloat {
+        let font = NSFont.systemFont(ofSize: 14)
+        let textStorage = NSTextStorage(string: text, attributes: [.font: font])
+        let layoutManager = NSLayoutManager()
+        let textContainer = NSTextContainer(size: NSSize(width: max(width, 11), height: CGFloat.greatestFiniteMagnitude))
+        textContainer.lineFragmentPadding = 5
+        layoutManager.addTextContainer(textContainer)
+        textStorage.addLayoutManager(layoutManager)
+        layoutManager.ensureLayout(for: textContainer)
+        let laidOutHeight = max(layoutManager.usedRect(for: textContainer).maxY,
+                                layoutManager.extraLineFragmentRect.maxY,
+                                layoutManager.defaultLineHeight(for: font))
+        return max(minimumHeight, ceil(laidOutHeight + 2 * verticalInset))
     }
 }
 
