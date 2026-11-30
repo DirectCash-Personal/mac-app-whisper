@@ -1,5 +1,21 @@
 import Foundation
 
+struct AIChatMessage: Equatable {
+    enum Role: String {
+        case user
+        case assistant
+    }
+
+    let role: Role
+    let text: String
+}
+
+struct AIActionReply: Equatable {
+    let text: String
+    let modelID: String?
+    let effort: String?
+}
+
 /// Executes a text action using the provider selected for that action.
 enum AIActionClient {
     static func availableModels(anthropic: Bool) -> [String] {
@@ -39,7 +55,19 @@ enum AIActionClient {
 
     static func run(prompt: String, model: String, effort: String, apiKey: String,
                     anthropic: Bool) async throws -> String {
-        let request = try makeRequest(prompt: prompt, model: model, effort: effort,
+        try await run(messages: [AIChatMessage(role: .user, text: prompt)], model: model,
+                      effort: effort, apiKey: apiKey, anthropic: anthropic)
+    }
+
+    static func run(messages: [AIChatMessage], model: String, effort: String, apiKey: String,
+                    anthropic: Bool) async throws -> String {
+        try await reply(messages: messages, model: model, effort: effort,
+                        apiKey: apiKey, anthropic: anthropic).text
+    }
+
+    static func reply(messages: [AIChatMessage], model: String, effort: String, apiKey: String,
+                      anthropic: Bool) async throws -> AIActionReply {
+        let request = try makeRequest(messages: messages, model: model, effort: effort,
                                       apiKey: apiKey, anthropic: anthropic)
         let (responseData, response) = try await URLSession.shared.data(for: request)
         guard let httpResponse = response as? HTTPURLResponse else {
@@ -49,10 +77,16 @@ enum AIActionClient {
             let providerError = try? JSONDecoder().decode(ProviderErrorEnvelope.self, from: responseData)
             throw AIActionError.providerFailure(httpResponse.statusCode, providerError?.error.message)
         }
-        return try responseText(from: responseData, anthropic: anthropic)
+        return try responseReply(from: responseData, anthropic: anthropic)
     }
 
     static func makeRequest(prompt: String, model: String, effort: String,
+                            apiKey: String, anthropic: Bool) throws -> URLRequest {
+        try makeRequest(messages: [AIChatMessage(role: .user, text: prompt)], model: model,
+                        effort: effort, apiKey: apiKey, anthropic: anthropic)
+    }
+
+    static func makeRequest(messages: [AIChatMessage], model: String, effort: String,
                             apiKey: String, anthropic: Bool) throws -> URLRequest {
         guard !apiKey.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
             throw AIActionError.missingAPIKey
@@ -60,7 +94,8 @@ enum AIActionClient {
         guard !model.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
             throw AIActionError.missingModel
         }
-        guard !prompt.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
+        guard !messages.isEmpty,
+              messages.allSatisfy({ !$0.text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty }) else {
             throw AIActionError.emptyPrompt
         }
         guard availableEfforts(model: model, anthropic: anthropic).contains(effort) else {
@@ -75,7 +110,7 @@ enum AIActionClient {
         if anthropic {
             request.setValue(apiKey, forHTTPHeaderField: "x-api-key")
             request.setValue("2023-06-01", forHTTPHeaderField: "anthropic-version")
-            requestBody["messages"] = [["role": "user", "content": prompt]]
+            requestBody["messages"] = messages.map { ["role": $0.role.rawValue, "content": $0.text] }
             requestBody["max_tokens"] = 32768
             if !effort.isEmpty { requestBody["output_config"] = ["effort": effort] }
             // Older models default to disabled thinking. Enable their adaptive mode explicitly.
@@ -84,7 +119,7 @@ enum AIActionClient {
             }
         } else {
             request.setValue("Bearer \(apiKey)", forHTTPHeaderField: "Authorization")
-            requestBody["input"] = prompt
+            requestBody["input"] = messages.map { ["role": $0.role.rawValue, "content": $0.text] }
             requestBody["store"] = false
             if !effort.isEmpty { requestBody["reasoning"] = ["effort": effort] }
         }
@@ -93,24 +128,35 @@ enum AIActionClient {
     }
 
     static func responseText(from responseData: Data, anthropic: Bool) throws -> String {
+        try responseReply(from: responseData, anthropic: anthropic).text
+    }
+
+    /// Optional execution metadata comes exclusively from the provider's response.
+    static func responseReply(from responseData: Data, anthropic: Bool) throws -> AIActionReply {
         let resultText: String
+        let reportedModel: String?
+        let reportedEffort: String?
         if anthropic {
             let message = try JSONDecoder().decode(AnthropicMessage.self, from: responseData)
             guard message.stop_reason == "end_turn" || message.stop_reason == "stop_sequence" else {
                 throw AIActionError.incompleteResponse
             }
             resultText = message.content.filter { $0.type == "text" }.compactMap(\.text).joined()
+            reportedModel = message.model
+            reportedEffort = message.output_config?.effort
         } else {
             let response = try JSONDecoder().decode(OpenAIResponse.self, from: responseData)
             guard response.status == "completed" else { throw AIActionError.incompleteResponse }
             resultText = response.output.filter { $0.type == "message" }
                 .flatMap { $0.content ?? [] }.filter { $0.type == "output_text" }
                 .compactMap(\.text).joined()
+            reportedModel = response.model
+            reportedEffort = response.reasoning?.effort
         }
         guard !resultText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
             throw AIActionError.emptyResponse
         }
-        return resultText
+        return AIActionReply(text: resultText, modelID: reportedModel, effort: reportedEffort)
     }
 
     private struct ProviderErrorEnvelope: Decodable {
@@ -126,15 +172,23 @@ enum AIActionClient {
     private struct AnthropicMessage: Decodable {
         let content: [TextBlock]
         let stop_reason: String?
+        let model: String?
+        let output_config: ReportedEffort?
     }
 
     private struct OpenAIResponse: Decodable {
         let status: String
         let output: [OutputMessage]
+        let model: String?
+        let reasoning: ReportedEffort?
         struct OutputMessage: Decodable {
             let type: String
             let content: [TextBlock]?
         }
+    }
+
+    private struct ReportedEffort: Decodable {
+        let effort: String?
     }
 }
 

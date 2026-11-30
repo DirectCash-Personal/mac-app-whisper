@@ -1,6 +1,7 @@
 import Foundation
 import Combine
 import Security
+import Carbon.HIToolbox
 
 struct AIShortcutAction: Codable, Identifiable, Equatable {
     var id: String
@@ -10,6 +11,47 @@ struct AIShortcutAction: Codable, Identifiable, Equatable {
     var effort: String
     var anthropic: Bool
     var outputMode: String
+    var keyCode: UInt32
+    var modifiers: UInt32
+
+    var isCustom: Bool { !["d", "t", "p"].contains(id) }
+
+    init(id: String, title: String, prompt: String, model: String, effort: String,
+         anthropic: Bool, outputMode: String, keyCode: UInt32? = nil, modifiers: UInt32? = nil) {
+        self.id = id
+        self.title = title
+        self.prompt = prompt
+        self.model = model
+        self.effort = effort
+        self.anthropic = anthropic
+        self.outputMode = outputMode
+        self.keyCode = keyCode ?? Self.legacyKeyCodes[id] ?? 0
+        self.modifiers = modifiers ?? (Self.legacyKeyCodes[id] == nil ? 0 : UInt32(optionKey))
+    }
+
+    private static let legacyKeyCodes: [String: UInt32] = ["d": 2, "t": 17, "p": 35]
+    private enum CodingKeys: String, CodingKey {
+        case id, title, prompt, model, effort, anthropic, outputMode, keyCode, modifiers
+    }
+
+    init(from decoder: Decoder) throws {
+        let values = try decoder.container(keyedBy: CodingKeys.self)
+        self.init(id: try values.decode(String.self, forKey: .id),
+                  title: try values.decode(String.self, forKey: .title),
+                  prompt: try values.decode(String.self, forKey: .prompt),
+                  model: try values.decode(String.self, forKey: .model),
+                  effort: try values.decode(String.self, forKey: .effort),
+                  anthropic: try values.decode(Bool.self, forKey: .anthropic),
+                  outputMode: try values.decode(String.self, forKey: .outputMode),
+                  keyCode: try values.decodeIfPresent(UInt32.self, forKey: .keyCode),
+                  modifiers: try values.decodeIfPresent(UInt32.self, forKey: .modifiers))
+    }
+
+    static func isValidGlobalShortcut(keyCode: UInt32, modifiers: UInt32) -> Bool {
+        let requiredModifier = UInt32(cmdKey | controlKey | optionKey)
+        let allowedModifiers = requiredModifier | UInt32(shiftKey)
+        return keyCode <= UInt16.max && modifiers & requiredModifier != 0 && modifiers & ~allowedModifiers == 0
+    }
 
     static let initialActions = ["d", "t", "p"].map { shortcutID in
         AIShortcutAction(id: shortcutID, title: "Ação \(shortcutID.uppercased())", prompt: "",
@@ -21,6 +63,7 @@ final class AIShortcutPreferences: ObservableObject {
     static let shared = AIShortcutPreferences()
 
     @Published var shortcutStatus = ""
+    @Published var isRecordingShortcut = false
 
     @Published var enabled: Bool {
         didSet { defaults.set(enabled, forKey: "SW_AIShortcutsEnabled") }
@@ -45,10 +88,61 @@ final class AIShortcutPreferences: ObservableObject {
         actions = AIShortcutAction.initialActions.map { initialAction in
             savedActions.first { $0.id == initialAction.id } ?? initialAction
         }
+        var knownIDs = Set(actions.map(\.id))
+        actions.append(contentsOf: savedActions.filter { knownIDs.insert($0.id).inserted })
     }
 
     func action(for shortcutID: String) -> AIShortcutAction? {
         actions.first { $0.id == shortcutID }
+    }
+
+    @discardableResult
+    func createAction() -> String {
+        let customID = UUID().uuidString.lowercased()
+        actions.append(AIShortcutAction(id: customID, title: "Novo atalho", prompt: "", model: "gpt-6.2-sol",
+                                        effort: "low", anthropic: false, outputMode: "preview",
+                                        keyCode: 0, modifiers: 0))
+        return customID
+    }
+
+    func removeAction(id: String) {
+        guard action(for: id)?.isCustom == true else { return }
+        actions.removeAll { $0.id == id }
+    }
+
+    func updateShortcut(id: String, keyCode: UInt32, modifiers: UInt32) throws {
+        guard AIShortcutAction.isValidGlobalShortcut(keyCode: keyCode, modifiers: modifiers) else {
+            throw ShortcutValidationError.invalidCombination
+        }
+        if let conflictingAction = actions.first(where: { $0.id != id && $0.keyCode == keyCode && $0.modifiers == modifiers }) {
+            throw ShortcutValidationError.alreadyUsed(conflictingAction.title)
+        }
+        guard let actionIndex = actions.firstIndex(where: { $0.id == id }) else { return }
+        var changedAction = actions[actionIndex]
+        changedAction.keyCode = keyCode
+        changedAction.modifiers = modifiers
+        actions[actionIndex] = changedAction
+    }
+
+    func validateDictationBindings(keyCode: UInt32, modifiers: UInt32, customEnabled: Bool, forceF5: Bool) throws {
+        if let conflict = actions.first(where: {
+            (customEnabled && $0.keyCode == keyCode && $0.modifiers == modifiers) ||
+            (forceF5 && $0.keyCode == 96 && $0.modifiers == 0)
+        }) {
+            throw ShortcutValidationError.alreadyUsed(conflict.title)
+        }
+    }
+
+    enum ShortcutValidationError: LocalizedError {
+        case invalidCombination
+        case alreadyUsed(String)
+
+        var errorDescription: String? {
+            switch self {
+            case .invalidCombination: return "Use uma combinação com Command, Control ou Option."
+            case .alreadyUsed(let title): return "Combinação já usada por \(title)."
+            }
+        }
     }
 
     func apiKey(for action: AIShortcutAction, settings: SettingsService) -> String? {

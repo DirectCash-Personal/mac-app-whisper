@@ -1,0 +1,275 @@
+import AppKit
+import SwiftUI
+
+struct AIShortcutChatTurn: Identifiable {
+    let id: UUID
+    var role: String
+    var text: String
+    var modelSummary: String?
+    var effortSummary: String?
+
+    init(id: UUID = UUID(), role: String, text: String, modelSummary: String? = nil, effortSummary: String? = nil) {
+        self.id = id
+        self.role = role
+        self.text = text
+        self.modelSummary = modelSummary
+        self.effortSummary = effortSummary
+    }
+}
+
+@MainActor
+final class AIShortcutChatState: ObservableObject {
+    @Published var turns: [AIShortcutChatTurn] = []
+    @Published var draft = ""
+    @Published var isSending = false
+    @Published var error: String?
+    @Published var canReplace = false
+    @Published var canRetry = false
+    @Published var modelSummary = ""
+    @Published var effortSummary = "Padrão do modelo"
+    @Published var replacementUnavailableReason = "Texto de página não editável. Use Copiar."
+    var onSend: () -> Void = {}
+    var onRetry: () -> Void = {}
+    var onCopy: () -> Void = {}
+    var onReplace: () -> Void = {}
+    var onClose: () -> Void = {}
+}
+
+struct AIShortcutChatView: View {
+    @ObservedObject var state: AIShortcutChatState
+
+    private var hasResponse: Bool {
+        state.turns.contains { $0.role == "assistant" && !$0.text.isEmpty }
+    }
+
+    var body: some View {
+        VStack(spacing: 0) {
+            HStack(alignment: .top, spacing: 12) {
+                VStack(alignment: .leading, spacing: 3) {
+                    Text(state.modelSummary)
+                        .font(.system(size: 13, weight: .semibold))
+                    Text(state.effortSummary.isEmpty ? "Padrão do modelo" : state.effortSummary)
+                        .font(.system(size: 11))
+                        .foregroundStyle(.secondary)
+                }
+                .fixedSize(horizontal: false, vertical: true)
+                Spacer(minLength: 0)
+                Button(action: state.onClose) {
+                    Image(systemName: "xmark")
+                }
+                .buttonStyle(.plain)
+                .accessibilityLabel("Fechar chat")
+                .help("Fechar (Esc)")
+            }
+            .padding(16)
+
+            Divider().overlay(Color.white.opacity(0.08))
+
+            ScrollViewReader { scrollProxy in
+                ScrollView {
+                    LazyVStack(alignment: .leading, spacing: 20) {
+                        ForEach(state.turns) { turn in
+                            VStack(alignment: .leading, spacing: 6) {
+                                Text(turn.role == "assistant" ? "IA" : "Você")
+                                    .font(.system(size: 11, weight: .semibold))
+                                    .foregroundStyle(.secondary)
+                                if turn.role == "assistant" {
+                                    AIShortcutMarkdownView(source: turn.text)
+                                    HStack(alignment: .top, spacing: 12) {
+                                        if let modelSummary = turn.modelSummary {
+                                            Text(modelSummary)
+                                        }
+                                        if let effortSummary = turn.effortSummary {
+                                            Text(effortSummary)
+                                        }
+                                    }
+                                    .font(.system(size: 10))
+                                    .foregroundStyle(.secondary)
+                                    .textSelection(.enabled)
+                                } else {
+                                    Text(turn.text)
+                                        .font(.system(size: 14))
+                                        .lineSpacing(4)
+                                        .textSelection(.enabled)
+                                        .frame(maxWidth: .infinity, alignment: .leading)
+                                        .fixedSize(horizontal: false, vertical: true)
+                                }
+                            }
+                            .id(turn.id)
+                        }
+                        if state.isSending {
+                            HStack(spacing: 8) {
+                                ProgressView().controlSize(.small)
+                                Text("Processando")
+                                    .font(.system(size: 12))
+                                    .foregroundStyle(.secondary)
+                            }
+                        }
+                        if let error = state.error {
+                            VStack(alignment: .leading, spacing: 8) {
+                                Text(error)
+                                    .font(.system(size: 12))
+                                    .foregroundStyle(Color.red)
+                                    .textSelection(.enabled)
+                                if state.canRetry {
+                                    Button("Tentar novamente", action: state.onRetry)
+                                        .disabled(state.isSending)
+                                }
+                            }
+                        }
+                        Color.clear.frame(height: 1).id("chat-bottom")
+                    }
+                    .padding(16)
+                }
+                .scrollContentBackground(.hidden)
+                .background(Color.clear)
+                .onChange(of: state.turns.count) { _, _ in
+                    scrollProxy.scrollTo("chat-bottom", anchor: .bottom)
+                }
+                .onChange(of: state.isSending) { _, _ in
+                    scrollProxy.scrollTo("chat-bottom", anchor: .bottom)
+                }
+            }
+
+            Divider().overlay(Color.white.opacity(0.08))
+
+            VStack(spacing: 10) {
+                AIShortcutChatInput(text: $state.draft, isSending: state.isSending) {
+                    guard !state.isSending, !state.canRetry,
+                          !state.draft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { return }
+                    state.onSend()
+                }
+                .frame(height: 76)
+                .overlay(alignment: .topLeading) {
+                    if state.draft.isEmpty {
+                        Text("Pergunte sobre o resultado")
+                            .font(.system(size: 14))
+                            .foregroundStyle(.tertiary)
+                            .padding(.horizontal, 5)
+                            .padding(.top, 5)
+                            .allowsHitTesting(false)
+                    }
+                }
+
+                HStack(spacing: 12) {
+                    Button("Copiar", action: state.onCopy)
+                        .disabled(!hasResponse || state.isSending)
+                    Button("Substituir", action: state.onReplace)
+                        .disabled(!state.canReplace || !hasResponse || state.isSending)
+                        .help(state.canReplace ? "Substituir o texto selecionado" : state.replacementUnavailableReason)
+                    Spacer(minLength: 0)
+                    Button("Enviar", action: state.onSend)
+                        .buttonStyle(.borderedProminent)
+                        .disabled(state.isSending || state.canRetry || state.draft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+                        .help("Return envia. Shift+Return insere uma nova linha.")
+                }
+                .controlSize(.small)
+            }
+            .padding(16)
+        }
+        .frame(minWidth: 460, minHeight: 420)
+        .background(AIShortcutChatBlur())
+        .clipShape(RoundedRectangle(cornerRadius: 14))
+        .overlay(RoundedRectangle(cornerRadius: 14).strokeBorder(Color.white.opacity(0.14)))
+        .preferredColorScheme(.dark)
+    }
+}
+
+private struct AIShortcutChatBlur: NSViewRepresentable {
+    func makeNSView(context: Context) -> NSVisualEffectView {
+        let visualEffectView = NSVisualEffectView()
+        visualEffectView.material = .hudWindow
+        visualEffectView.blendingMode = .behindWindow
+        visualEffectView.state = .active
+        return visualEffectView
+    }
+
+    func updateNSView(_ visualEffectView: NSVisualEffectView, context: Context) {}
+}
+
+private struct AIShortcutChatInput: NSViewRepresentable {
+    @Binding var text: String
+    var isSending: Bool
+    var onSubmit: () -> Void
+
+    func makeCoordinator() -> Coordinator {
+        Coordinator(self)
+    }
+
+    func makeNSView(context: Context) -> NSScrollView {
+        let scrollView = NSScrollView()
+        scrollView.drawsBackground = false
+        scrollView.borderType = .noBorder
+        scrollView.hasVerticalScroller = true
+        scrollView.autohidesScrollers = true
+
+        let textView = AIShortcutQuestionTextView()
+        textView.drawsBackground = false
+        textView.isRichText = false
+        textView.isAutomaticQuoteSubstitutionEnabled = false
+        textView.isAutomaticDashSubstitutionEnabled = false
+        textView.font = .systemFont(ofSize: 14)
+        textView.textColor = .labelColor
+        textView.insertionPointColor = .labelColor
+        textView.isVerticallyResizable = true
+        textView.isHorizontallyResizable = false
+        textView.autoresizingMask = [.width]
+        textView.textContainer?.widthTracksTextView = true
+        textView.minSize = NSSize(width: 0, height: 76)
+        textView.maxSize = NSSize(width: CGFloat.greatestFiniteMagnitude, height: CGFloat.greatestFiniteMagnitude)
+        textView.textContainer?.containerSize = NSSize(width: 460, height: CGFloat.greatestFiniteMagnitude)
+        textView.delegate = context.coordinator
+        textView.setAccessibilityLabel("Pergunta para a IA")
+        textView.onSubmit = onSubmit
+        textView.canTakeInitialFocus = !isSending
+        scrollView.documentView = textView
+        return scrollView
+    }
+
+    func updateNSView(_ scrollView: NSScrollView, context: Context) {
+        context.coordinator.parent = self
+        guard let textView = scrollView.documentView as? AIShortcutQuestionTextView else { return }
+        if textView.string != text {
+            textView.string = text
+        }
+        textView.onSubmit = onSubmit
+        textView.canTakeInitialFocus = !isSending
+        textView.takeInitialFocusIfAvailable()
+    }
+
+    final class Coordinator: NSObject, NSTextViewDelegate {
+        var parent: AIShortcutChatInput
+
+        init(_ parent: AIShortcutChatInput) { self.parent = parent }
+
+        func textDidChange(_ notification: Notification) {
+            guard let textView = notification.object as? NSTextView else { return }
+            parent.text = textView.string
+        }
+    }
+}
+
+private final class AIShortcutQuestionTextView: NSTextView {
+    var onSubmit: () -> Void = {}
+    var canTakeInitialFocus = false
+
+    override func viewDidMoveToWindow() {
+        super.viewDidMoveToWindow()
+        takeInitialFocusIfAvailable()
+    }
+
+    func takeInitialFocusIfAvailable() {
+        guard canTakeInitialFocus, let window, window.isKeyWindow,
+              window.firstResponder == nil || window.firstResponder === window else { return }
+        window.makeFirstResponder(self)
+    }
+
+    override func keyDown(with event: NSEvent) {
+        if (event.keyCode == 36 || event.keyCode == 76),
+           !event.modifierFlags.contains(.shift), !hasMarkedText() {
+            onSubmit()
+            return
+        }
+        super.keyDown(with: event)
+    }
+}

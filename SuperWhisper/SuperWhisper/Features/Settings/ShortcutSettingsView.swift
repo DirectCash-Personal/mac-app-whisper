@@ -6,8 +6,8 @@ struct ShortcutSettingsView: View {
     @EnvironmentObject var settingsService: SettingsService
     @State private var keyCode: UInt32 = 2        // D
     @State private var modifiers: UInt32 = 0
-    @State private var forceF5: Bool = true
-    @State private var customEnabled: Bool = true
+    @ObservedObject private var aiShortcutPreferences = AIShortcutPreferences.shared
+    @State private var shortcutError = ""
 
     var body: some View {
         ScrollView(.vertical, showsIndicators: false) {
@@ -36,14 +36,11 @@ struct ShortcutSettingsView: View {
 
                 // ── F5 Toggle Card ──────────────────────────
                 toggleCard(
-                    isOn: $forceF5,
+                    isOn: Binding(get: { settingsService.forceF5DictationKey }, set: { applyDictationConfiguration(forceF5: $0) }),
                     title: "Force F5 (Dictation Key)",
                     subtitle: "Remaps the Mac dictation key to SuperWhisper",
                     icon: "globe.badge.chevron.backward"
-                ) { newValue in
-                    settingsService.forceF5DictationKey = newValue
-                    reRegisterHotkey()
-                }
+                )
 
                 // ── Divider ─────────────────────────────────
                 HStack(spacing: AppSpacing.sm) {
@@ -57,7 +54,7 @@ struct ShortcutSettingsView: View {
                 // ── Custom Shortcut Card ────────────────────
                 VStack(spacing: AppSpacing.md) {
                     // Toggle header
-                    Toggle(isOn: $customEnabled) {
+                    Toggle(isOn: Binding(get: { settingsService.customShortcutEnabled }, set: { applyDictationConfiguration(customEnabled: $0) })) {
                         HStack(spacing: AppSpacing.sm) {
                             Image(systemName: "command")
                                 .font(.system(size: 14))
@@ -75,32 +72,30 @@ struct ShortcutSettingsView: View {
                         }
                     }
                     .toggleStyle(SwitchToggleStyle(tint: AppColors.accent))
-                    .onChange(of: customEnabled) { _, newValue in
-                        settingsService.customShortcutEnabled = newValue
-                        reRegisterHotkey()
-                    }
 
                     // Shortcut recorder (only when enabled)
-                    if customEnabled {
+                    if settingsService.customShortcutEnabled {
                         ShortcutRecorderView(
                             keyCode: $keyCode,
-                            modifiers: $modifiers
+                            modifiers: $modifiers,
+                            onRecordingChanged: { aiShortcutPreferences.isRecordingShortcut = $0 },
+                            onShortcutRecorded: { recordedKey, recordedModifiers in
+                                applyDictationConfiguration(keyCode: recordedKey, modifiers: recordedModifiers)
+                            }
                         )
-                        .onChange(of: keyCode) { _, newValue in
-                            settingsService.hotkeyKeyCode = newValue
-                            reRegisterHotkey()
-                        }
-                        .onChange(of: modifiers) { _, newValue in
-                            settingsService.hotkeyModifiers = newValue
-                            reRegisterHotkey()
-                        }
                         .transition(.opacity.combined(with: .scale(scale: 0.95)))
                     }
                 }
                 .padding(AppSpacing.lg)
                 .background(AppColors.backgroundSecondary)
                 .cornerRadius(AppRadius.md)
-                .animation(.easeInOut(duration: 0.2), value: customEnabled)
+                .animation(.easeInOut(duration: 0.2), value: settingsService.customShortcutEnabled)
+
+                if !shortcutError.isEmpty {
+                    Text(shortcutError)
+                        .font(AppTypography.caption)
+                        .foregroundColor(AppColors.error)
+                }
 
                 // ── Tips ────────────────────────────────────
                 VStack(spacing: AppSpacing.xs) {
@@ -121,9 +116,8 @@ struct ShortcutSettingsView: View {
         .onAppear {
             keyCode = settingsService.hotkeyKeyCode
             modifiers = settingsService.hotkeyModifiers
-            forceF5 = settingsService.forceF5DictationKey
-            customEnabled = settingsService.customShortcutEnabled
         }
+        .onDisappear { aiShortcutPreferences.isRecordingShortcut = false }
     }
 
     // MARK: - Components
@@ -132,8 +126,7 @@ struct ShortcutSettingsView: View {
         isOn: Binding<Bool>,
         title: String,
         subtitle: String,
-        icon: String,
-        onChange: @escaping (Bool) -> Void
+        icon: String
     ) -> some View {
         Toggle(isOn: isOn) {
             HStack(spacing: AppSpacing.sm) {
@@ -156,9 +149,6 @@ struct ShortcutSettingsView: View {
         .padding(AppSpacing.lg)
         .background(AppColors.backgroundSecondary)
         .cornerRadius(AppRadius.md)
-        .onChange(of: isOn.wrappedValue) { _, newValue in
-            onChange(newValue)
-        }
     }
 
     private func dividerLine() -> some View {
@@ -183,15 +173,31 @@ struct ShortcutSettingsView: View {
     // MARK: - Actions
 
     private func resetToDefault() {
-        keyCode = 2  // D
-        modifiers = UInt32(controlKey)  // Control
-        forceF5 = true
-        customEnabled = true
-        settingsService.hotkeyKeyCode = keyCode
-        settingsService.hotkeyModifiers = modifiers
-        settingsService.forceF5DictationKey = true
-        settingsService.customShortcutEnabled = true
-        reRegisterHotkey()
+        applyDictationConfiguration(keyCode: 2, modifiers: UInt32(controlKey), forceF5: true, customEnabled: true)
+    }
+
+    private func applyDictationConfiguration(keyCode proposedKeyCode: UInt32? = nil, modifiers proposedModifiers: UInt32? = nil,
+                                            forceF5 proposedForceF5: Bool? = nil, customEnabled proposedCustomEnabled: Bool? = nil) {
+        let candidateKeyCode = proposedKeyCode ?? settingsService.hotkeyKeyCode
+        let candidateModifiers = proposedModifiers ?? settingsService.hotkeyModifiers
+        let candidateForceF5 = proposedForceF5 ?? settingsService.forceF5DictationKey
+        let candidateCustomEnabled = proposedCustomEnabled ?? settingsService.customShortcutEnabled
+        do {
+            try aiShortcutPreferences.validateDictationBindings(keyCode: candidateKeyCode, modifiers: candidateModifiers,
+                                                               customEnabled: candidateCustomEnabled, forceF5: candidateForceF5)
+            settingsService.hotkeyKeyCode = candidateKeyCode
+            settingsService.hotkeyModifiers = candidateModifiers
+            settingsService.forceF5DictationKey = candidateForceF5
+            settingsService.customShortcutEnabled = candidateCustomEnabled
+            keyCode = candidateKeyCode
+            modifiers = candidateModifiers
+            shortcutError = ""
+            reRegisterHotkey()
+        } catch {
+            keyCode = settingsService.hotkeyKeyCode
+            modifiers = settingsService.hotkeyModifiers
+            shortcutError = error.localizedDescription
+        }
     }
 
     private func reRegisterHotkey() {

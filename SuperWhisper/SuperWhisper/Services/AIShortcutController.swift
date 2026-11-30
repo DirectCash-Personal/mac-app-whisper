@@ -1,6 +1,8 @@
 import AppKit
 import ApplicationServices
 import Combine
+import Carbon.HIToolbox
+import SwiftUI
 
 private func handleAIShortcutEvent(
     proxy: CGEventTapProxy, type: CGEventType, event: CGEvent, context: UnsafeMutableRawPointer?
@@ -17,9 +19,10 @@ final class AIShortcutController: NSObject, NSWindowDelegate {
     private let preferences: AIShortcutPreferences
     private let settings: SettingsService
     private var enabledSubscription: AnyCancellable?
+    private var actionsSubscription: AnyCancellable?
     private var keyboardTap: CFMachPort?
     private var keyboardTapSource: CFRunLoopSource?
-    private var consumedKeys: Set<Int64> = []
+    private var keyRouter = AIShortcutKeyRouter()
     private var raycastLaunchObserver: NSObjectProtocol?
     private var needsRaycastTapRefresh = false
     private var stopped = false
@@ -27,12 +30,10 @@ final class AIShortcutController: NSObject, NSWindowDelegate {
     private var replacementTask: Task<Void, Never>?
     private var sourceApplication: NSRunningApplication?
     private var resultPanel: AIShortcutResultPanel?
-    private var resultTextView: NSTextView?
-    private var copyButton: NSButton?
-    private var replaceButton: NSButton?
+    private let chatState = AIShortcutChatState()
+    private var conversation: AIShortcutChatConversation?
     private var capturedSelection: AISelectedText?
     private var generatedText: String?
-    private var panelStatus: NSTextField?
 
     init(settings: SettingsService, preferences: AIShortcutPreferences = .shared) {
         self.settings = settings
@@ -47,6 +48,9 @@ final class AIShortcutController: NSObject, NSWindowDelegate {
                 self?.refreshTapAfterRaycastLaunch()
             }
         }
+        actionsSubscription = preferences.$actions.removeDuplicates().sink { [weak self] actions in
+            Task { @MainActor in self?.updateBindingStatus(actions) }
+        }
         enabledSubscription = preferences.$enabled.removeDuplicates().sink { [weak self] enabled in
             Task { @MainActor in self?.register(enabled: enabled) }
         }
@@ -58,10 +62,9 @@ final class AIShortcutController: NSObject, NSWindowDelegate {
             NSWorkspace.shared.notificationCenter.removeObserver(raycastLaunchObserver)
         }
         raycastLaunchObserver = nil
-        executionTask?.cancel()
-        replacementTask?.cancel()
-        executionTask = nil
+        invalidateConversation()
         enabledSubscription?.cancel()
+        actionsSubscription?.cancel()
         unregister()
         resultPanel?.close()
     }
@@ -71,13 +74,13 @@ final class AIShortcutController: NSObject, NSWindowDelegate {
         if let keyboardTapSource { CFRunLoopRemoveSource(CFRunLoopGetMain(), keyboardTapSource, .commonModes) }
         keyboardTap = nil
         keyboardTapSource = nil
-        consumedKeys.removeAll()
+        keyRouter = AIShortcutKeyRouter()
     }
 
     private func refreshTapAfterRaycastLaunch() {
         guard preferences.enabled, !stopped else { return }
         // Drain consumed key-up events before changing the tap's position in the HID chain.
-        guard consumedKeys.isEmpty else {
+        guard !keyRouter.hasPressedKeys else {
             needsRaycastTapRefresh = true
             return
         }
@@ -86,11 +89,10 @@ final class AIShortcutController: NSObject, NSWindowDelegate {
 
     private func register(enabled: Bool) {
         guard !stopped else { return }
-        if !consumedKeys.isEmpty {
+        if keyRouter.hasPressedKeys {
             needsRaycastTapRefresh = enabled
             if !enabled {
-                executionTask?.cancel()
-                replacementTask?.cancel()
+                invalidateConversation()
                 resultPanel?.orderOut(nil)
             }
             return
@@ -98,8 +100,7 @@ final class AIShortcutController: NSObject, NSWindowDelegate {
         unregister()
         preferences.shortcutStatus = ""
         guard enabled else {
-            executionTask?.cancel()
-            replacementTask?.cancel()
+            invalidateConversation()
             resultPanel?.orderOut(nil)
             return
         }
@@ -116,6 +117,12 @@ final class AIShortcutController: NSObject, NSWindowDelegate {
         keyboardTapSource = CFMachPortCreateRunLoopSource(kCFAllocatorDefault, tap, 0)
         CFRunLoopAddSource(CFRunLoopGetMain(), keyboardTapSource, .commonModes)
         CGEvent.tapEnable(tap: tap, enable: true)
+        updateBindingStatus(preferences.actions)
+    }
+
+    private func updateBindingStatus(_ actions: [AIShortcutAction]) {
+        guard keyboardTap != nil else { return }
+        preferences.shortcutStatus = AIShortcutKeyRouter.configurationError(for: actions) ?? ""
     }
 
     fileprivate func handleKeyboardEvent(type: CGEventType, event: CGEvent) -> Unmanaged<CGEvent>? {
@@ -123,34 +130,40 @@ final class AIShortcutController: NSObject, NSWindowDelegate {
             if let keyboardTap { CGEvent.tapEnable(tap: keyboardTap, enable: true) }
             return Unmanaged.passUnretained(event)
         }
-        let keyCode = event.getIntegerValueField(.keyboardEventKeycode)
-        if type == .keyUp, consumedKeys.remove(keyCode) != nil {
-            if consumedKeys.isEmpty {
-                if !preferences.enabled {
-                    DispatchQueue.main.async { [weak self] in self?.register(enabled: false) }
-                } else if needsRaycastTapRefresh {
-                    needsRaycastTapRefresh = false
-                    DispatchQueue.main.async { [weak self] in self?.refreshTapAfterRaycastLaunch() }
-                }
+        let rawKeyCode = event.getIntegerValueField(.keyboardEventKeycode)
+        guard rawKeyCode >= 0, rawKeyCode <= Int64(UInt16.max) else { return Unmanaged.passUnretained(event) }
+        let normalizedModifiers = AIShortcutKeyboardModifiers.normalized(keyCode: UInt32(rawKeyCode), flags: event.flags)
+        let decision = keyRouter.route(
+            keyCode: UInt32(rawKeyCode), modifiers: normalizedModifiers ?? 0,
+            isKeyDown: type == .keyDown, isKeyUp: type == .keyUp,
+            isRepeat: event.getIntegerValueField(.keyboardEventAutorepeat) != 0,
+            hasAdditionalModifiers: normalizedModifiers == nil,
+            bindings: preferences.actions, enabled: preferences.enabled,
+            isRecording: preferences.isRecordingShortcut
+        )
+        if type == .keyUp, !keyRouter.hasPressedKeys {
+            if !preferences.enabled {
+                DispatchQueue.main.async { [weak self] in self?.register(enabled: false) }
+            } else if needsRaycastTapRefresh {
+                needsRaycastTapRefresh = false
+                DispatchQueue.main.async { [weak self] in self?.refreshTapAfterRaycastLaunch() }
             }
+        }
+        switch decision {
+        case .pass: return Unmanaged.passUnretained(event)
+        case .consume: return nil
+        case .invoke(let actionID):
+            DispatchQueue.main.async { [weak self] in self?.runShortcut(actionID: actionID) }
             return nil
         }
-        if type == .keyDown, consumedKeys.contains(keyCode) { return nil }
-        let modifiers = event.flags.intersection([.maskCommand, .maskControl, .maskAlternate, .maskShift])
-        let identifiers: [Int64: UInt32] = [2: 1, 17: 2, 35: 3]
-        guard type == .keyDown, modifiers == .maskAlternate, preferences.enabled,
-              let identifier = identifiers[keyCode] else { return Unmanaged.passUnretained(event) }
-        let isFirstPress = consumedKeys.insert(keyCode).inserted
-        if isFirstPress {
-            DispatchQueue.main.async { [weak self] in self?.runShortcut(identifier: identifier) }
-        }
-        return nil
     }
 
-    fileprivate func runShortcut(identifier: UInt32) {
-        guard executionTask == nil, replacementTask == nil, preferences.enabled, !stopped else { return }
-        let identifiers: [UInt32: String] = [1: "d", 2: "t", 3: "p"]
-        guard let actionID = identifiers[identifier], let action = preferences.action(for: actionID) else { return }
+    fileprivate func runShortcut(actionID: String) {
+        guard preferences.enabled, !preferences.isRecordingShortcut, !stopped else { return }
+        invalidateConversation()
+        guard let action = preferences.action(for: actionID) else { return }
+        chatState.modelSummary = "\(action.anthropic ? "Anthropic" : "OpenAI") · \(action.model)"
+        chatState.effortSummary = action.effort.isEmpty ? "Padrão do modelo" : action.effort
         sourceApplication = NSWorkspace.shared.frontmostApplication
         guard !action.prompt.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
             showMessage("Configure o prompt de \(action.title) em Ajustes > Atalhos de IA.")
@@ -160,59 +173,120 @@ final class AIShortcutController: NSObject, NSWindowDelegate {
             showMessage("Configure a chave de API em Ajustes > Atalhos de IA.")
             return
         }
+        do {
+            let selection = AIShortcutPrompt.requiresSelection(template: action.prompt)
+                ? try AISelectedText.capture() : nil
+            var explicitClipboard = ""
+            let prompt = try AIShortcutPrompt.prepare(template: action.prompt, selection: selection?.text) {
+                explicitClipboard = NSPasteboard.general.string(forType: .string) ?? ""
+                return explicitClipboard
+            }
+            capturedSelection = selection
+            conversation = AIShortcutChatConversation(action: action, apiKey: apiKey,
+                                                       transcript: AIShortcutChatTranscript(initialPrompt: prompt))
+            chatState.turns = [AIShortcutChatTurn(role: "user", text: selection?.text ?? explicitClipboard)]
+            chatState.canReplace = false
+            showPanel(title: action.title, focusResult: action.outputMode == "preview")
+            sendPendingQuestion()
+        } catch {
+            showMessage(error.localizedDescription)
+        }
+    }
+
+    private func invalidateConversation() {
+        executionTask?.cancel()
+        replacementTask?.cancel()
+        executionTask = nil
+        replacementTask = nil
+        conversation = nil
+        capturedSelection = nil
+        generatedText = nil
+        chatState.turns = []
+        chatState.modelSummary = ""
+        chatState.effortSummary = ""
+        chatState.draft = ""
+        chatState.isSending = false
+        chatState.error = nil
+        chatState.canRetry = false
+        chatState.canReplace = false
+    }
+
+    private func submitFollowUp() {
+        guard executionTask == nil, replacementTask == nil,
+              var currentConversation = conversation else { return }
+        let question = chatState.draft.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard currentConversation.transcript.appendQuestion(question) else { return }
+        conversation = currentConversation
+        chatState.turns.append(AIShortcutChatTurn(role: "user", text: question))
+        chatState.draft = ""
+        sendPendingQuestion()
+    }
+
+    private func sendPendingQuestion() {
+        guard executionTask == nil, let requestConversation = conversation,
+              requestConversation.transcript.awaitingReply, !stopped else { return }
+        let sessionID = requestConversation.transcript.id
+        let firstTurn = requestConversation.transcript.messages.count == 1
+        chatState.isSending = true
+        chatState.error = nil
+        chatState.canRetry = false
         executionTask = Task { [weak self] in
             guard let self else { return }
-            defer { self.executionTask = nil }
+            defer {
+                if self.conversation?.transcript.id == sessionID {
+                    self.executionTask = nil
+                    self.chatState.isSending = false
+                }
+            }
             do {
-                let selection = AIShortcutPrompt.requiresSelection(template: action.prompt)
-                    ? try AISelectedText.capture() : nil
+                let action = requestConversation.action
+                let reply = try await AIActionClient.reply(messages: requestConversation.transcript.messages,
+                                                           model: action.model, effort: action.effort,
+                                                           apiKey: requestConversation.apiKey,
+                                                           anthropic: action.anthropic)
                 try Task.checkCancellation()
-                capturedSelection = selection
-                generatedText = nil
-                showPanel(title: action.title, text: "Processando…", result: false, focusResult: action.outputMode == "preview")
-                let prompt = try AIShortcutPrompt.prepare(template: action.prompt, selection: selection?.text) {
-                    NSPasteboard.general.string(forType: .string) ?? ""
-                }
-                let result = try await AIActionClient.run(prompt: prompt, model: action.model,
-                                                        effort: action.effort, apiKey: apiKey,
-                                                        anthropic: action.anthropic)
-                try Task.checkCancellation()
-                generatedText = result
-                showPanel(title: action.title, text: result, result: true, focusResult: action.outputMode != "replace")
-                if action.outputMode == "copy" { copyResult(nil) }
-                if action.outputMode == "replace" { await replaceResult() }
-            } catch is CancellationError {
-                resultPanel?.orderOut(nil)
+                guard self.conversation?.transcript.id == sessionID else { return }
+                let metadata = AIShortcutReplyMetadata(modelID: reply.modelID, effort: reply.effort,
+                                                       requestedModel: action.model, requestedEffort: action.effort)
+                self.conversation?.transcript.appendAnswer(reply.text)
+                self.chatState.turns.append(AIShortcutChatTurn(role: "assistant", text: reply.text,
+                                                             modelSummary: metadata.modelSummary,
+                                                             effortSummary: metadata.effortSummary))
+                self.generatedText = reply.text
+                let sameAsSelection = reply.text == self.capturedSelection?.text
+                self.chatState.canReplace = self.capturedSelection?.canReplace == true && !sameAsSelection
+                self.chatState.replacementUnavailableReason = sameAsSelection
+                    ? "A resposta já é igual ao texto selecionado."
+                    : "Texto de página não editável. Use Copiar."
+                self.showPanel(title: action.title, focusResult: !firstTurn || action.outputMode != "replace")
+                if firstTurn && action.outputMode == "copy" { self.copyResult(nil) }
+                if firstTurn && action.outputMode == "replace" { await self.replaceResult() }
             } catch {
-                if Task.isCancelled {
-                    resultPanel?.orderOut(nil)
-                } else {
-                    showMessage(error.localizedDescription)
-                }
+                guard !Task.isCancelled, self.conversation?.transcript.id == sessionID else { return }
+                // The pending user turn stays in both transcripts so retry sends it exactly once.
+                self.chatState.error = error.localizedDescription
+                self.chatState.canRetry = true
+                self.showPanel(title: requestConversation.action.title)
             }
         }
     }
 
     private func showMessage(_ message: String) {
         generatedText = nil
-        showPanel(title: "Atalhos de IA", text: message, result: false)
+        chatState.error = message
+        chatState.canRetry = false
+        showPanel(title: "Atalhos de IA")
     }
 
-    private func showPanel(title: String, text: String, result: Bool, focusResult: Bool = true) {
+    private func showPanel(title: String, focusResult: Bool = true) {
         if resultPanel == nil { makePanel() }
         resultPanel?.title = title
-        resultTextView?.string = text
-        copyButton?.isEnabled = result
-        replaceButton?.isEnabled = result && capturedSelection?.canReplace == true
-        panelStatus?.stringValue = result ? "Resultado" : title
         guard let panel = resultPanel else { return }
         if !panel.isVisible, let screen = NSScreen.screens.first(where: { $0.frame.contains(NSEvent.mouseLocation) }) ?? NSScreen.main {
             let frame = screen.visibleFrame
             panel.setFrameOrigin(NSPoint(x: frame.midX - panel.frame.width / 2,
                                          y: frame.midY - panel.frame.height / 2))
         }
-        // Capture happens before presentation. An accessory app launched hidden must
-        // explicitly unhide before the WindowServer can display its first panel.
         if NSApp.isHidden { NSApp.unhideWithoutActivation() }
         panel.orderFrontRegardless()
         let frontApplication = NSWorkspace.shared.frontmostApplication
@@ -223,77 +297,38 @@ final class AIShortcutController: NSObject, NSWindowDelegate {
     }
 
     private func makePanel() {
-        let panel = AIShortcutResultPanel(contentRect: NSRect(x: 0, y: 0, width: 620, height: 400),
-                            styleMask: [.titled, .closable, .resizable],
-                            backing: .buffered, defer: false)
+        let panel = AIShortcutResultPanel(contentRect: NSRect(x: 0, y: 0, width: 680, height: 560),
+                                          styleMask: [.titled, .closable, .resizable],
+                                          backing: .buffered, defer: false)
         panel.closeAction = { [weak self] in self?.closePanel() }
-        panel.replaceAction = { [weak self] in
-            guard self?.replaceButton?.isEnabled == true else { return }
-            self?.replaceResultClicked()
-        }
+        panel.copyAction = { [weak self] in self?.copyResult(nil) }
         panel.delegate = self
         panel.isReleasedWhenClosed = false
         panel.isFloatingPanel = true
+        panel.isOpaque = false
+        panel.backgroundColor = .clear
         panel.collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary, .transient]
         panel.level = .floating
         panel.hidesOnDeactivate = false
-        panel.minSize = NSSize(width: 420, height: 250)
+        panel.minSize = NSSize(width: 460, height: 350)
         panel.appearance = NSAppearance(named: .darkAqua)
-        let content = NSView()
-        panel.contentView = content
-        let scroll = NSScrollView()
-        scroll.hasVerticalScroller = true
-        let textView = NSTextView()
-        textView.isEditable = false
-        textView.isSelectable = true
-        textView.font = .systemFont(ofSize: 14)
-        textView.textContainerInset = NSSize(width: 12, height: 12)
-        textView.isVerticallyResizable = true
-        textView.autoresizingMask = [.width]
-        textView.textContainer?.widthTracksTextView = true
-        scroll.documentView = textView
-        let copy = NSButton(title: "Copiar ⇧⌘C", target: self, action: #selector(copyResult(_:)))
-        copy.keyEquivalent = "c"
-        copy.keyEquivalentModifierMask = [.command, .shift]
-        copy.setAccessibilityLabel("Copiar resultado, Command Shift C")
-        let replace = NSButton(title: "Substituir ↵", target: self, action: #selector(replaceResultClicked))
-        let cancel = NSButton(title: "Fechar", target: self, action: #selector(closePanel))
-        let status = NSTextField(labelWithString: "")
-        let controls = NSStackView(views: [status, copy, replace, cancel])
-        controls.spacing = 10
-        controls.orientation = .horizontal
-        controls.alignment = .centerY
-        for view in [scroll, controls] {
-            view.translatesAutoresizingMaskIntoConstraints = false
-            content.addSubview(view)
-        }
-        NSLayoutConstraint.activate([
-            scroll.topAnchor.constraint(equalTo: content.topAnchor),
-            scroll.leadingAnchor.constraint(equalTo: content.leadingAnchor),
-            scroll.trailingAnchor.constraint(equalTo: content.trailingAnchor),
-            scroll.bottomAnchor.constraint(equalTo: controls.topAnchor, constant: -12),
-            controls.leadingAnchor.constraint(equalTo: content.leadingAnchor, constant: 12),
-            controls.trailingAnchor.constraint(equalTo: content.trailingAnchor, constant: -12),
-            controls.bottomAnchor.constraint(equalTo: content.bottomAnchor, constant: -12)
-        ])
-        status.setContentHuggingPriority(.defaultLow, for: .horizontal)
+        chatState.onSend = { [weak self] in self?.submitFollowUp() }
+        chatState.onRetry = { [weak self] in self?.sendPendingQuestion() }
+        chatState.onCopy = { [weak self] in self?.copyResult(nil) }
+        chatState.onReplace = { [weak self] in self?.replaceResultClicked() }
+        chatState.onClose = { [weak self] in self?.closePanel() }
+        panel.contentView = NSHostingView(rootView: AIShortcutChatView(state: chatState))
         resultPanel = panel
-        resultTextView = textView
-        copyButton = copy
-        replaceButton = replace
-        panelStatus = status
     }
 
     func windowShouldClose(_ sender: NSWindow) -> Bool {
-        executionTask?.cancel()
-        replacementTask?.cancel()
+        invalidateConversation()
         returnFocusAfterDismissal()
         return true
     }
 
     @objc private func closePanel() {
-        executionTask?.cancel()
-        replacementTask?.cancel()
+        invalidateConversation()
         resultPanel?.orderOut(nil)
         returnFocusAfterDismissal()
     }
@@ -308,41 +343,101 @@ final class AIShortcutController: NSObject, NSWindowDelegate {
         guard let generatedText else { return }
         NSPasteboard.general.clearContents()
         NSPasteboard.general.setString(generatedText, forType: .string)
-        panelStatus?.stringValue = "Copiado"
     }
 
     @objc private func replaceResultClicked() {
-        guard replacementTask == nil else { return }
+        guard replacementTask == nil, executionTask == nil, chatState.canReplace,
+              let sessionID = conversation?.transcript.id else { return }
         replacementTask = Task { [weak self] in
             guard let self else { return }
-            defer { replacementTask = nil }
+            defer {
+                if conversation?.transcript.id == sessionID { replacementTask = nil }
+            }
             await replaceResult(restoreSourceFocus: true)
         }
     }
 
     private func replaceResult(restoreSourceFocus: Bool = false) async {
-        guard let generatedText, let capturedSelection else { return }
+        guard let generatedText, let capturedSelection,
+              let sessionID = conversation?.transcript.id else { return }
+        guard generatedText != capturedSelection.text else {
+            chatState.canReplace = false
+            chatState.replacementUnavailableReason = "A resposta já é igual ao texto selecionado."
+            showPanel(title: conversation?.action.title ?? "Atalhos de IA")
+            return
+        }
         do {
             if restoreSourceFocus {
                 resultPanel?.orderOut(nil)
                 try await capturedSelection.restoreFocus()
             }
             try Task.checkCancellation()
+            guard conversation?.transcript.id == sessionID else { return }
             try await capturedSelection.replace(with: generatedText)
             resultPanel?.orderOut(nil)
         } catch {
-            guard !Task.isCancelled else { return }
-            panelStatus?.stringValue = error.localizedDescription
+            guard !Task.isCancelled, conversation?.transcript.id == sessionID else { return }
+            chatState.error = error.localizedDescription
+            chatState.canRetry = false
             resultPanel?.makeKeyAndOrderFront(nil)
         }
+    }
+}
+
+struct AIShortcutReplyMetadata {
+    let modelSummary: String
+    let effortSummary: String
+
+    init(modelID: String?, effort: String?, requestedModel: String, requestedEffort: String) {
+        let reportedModel = modelID?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        let reportedEffort = effort?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        modelSummary = reportedModel.isEmpty
+            ? "Modelo: não informado pelo provedor (solicitado \(requestedModel))"
+            : "Modelo: \(reportedModel)"
+        if !reportedEffort.isEmpty {
+            effortSummary = "Esforço: \(reportedEffort)"
+        } else if requestedEffort.isEmpty {
+            effortSummary = "Esforço: padrão do modelo"
+        } else {
+            effortSummary = "Esforço: não informado pelo provedor (solicitado \(requestedEffort))"
+        }
+    }
+}
+
+private struct AIShortcutChatConversation {
+    let action: AIShortcutAction
+    let apiKey: String
+    var transcript: AIShortcutChatTranscript
+}
+
+/// Only the provider transcript contains the initial instruction. The view receives the selected text.
+struct AIShortcutChatTranscript {
+    let id = UUID()
+    private(set) var messages: [AIChatMessage]
+    private(set) var awaitingReply = true
+
+    init(initialPrompt: String) {
+        messages = [AIChatMessage(role: .user, text: initialPrompt)]
+    }
+
+    mutating func appendQuestion(_ question: String) -> Bool {
+        guard !awaitingReply, !question.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { return false }
+        messages.append(AIChatMessage(role: .user, text: question))
+        awaitingReply = true
+        return true
+    }
+
+    mutating func appendAnswer(_ answer: String) {
+        guard awaitingReply else { return }
+        messages.append(AIChatMessage(role: .assistant, text: answer))
+        awaitingReply = false
     }
 }
 
 @MainActor
 private final class AIShortcutResultPanel: NSPanel {
     var closeAction: (() -> Void)?
-    var replaceAction: (() -> Void)?
-    private var returnPressed = false
+    var copyAction: (() -> Void)?
     override var canBecomeKey: Bool { true }
     override var canBecomeMain: Bool { false }
 
@@ -351,17 +446,75 @@ private final class AIShortcutResultPanel: NSPanel {
             closeAction?()
             return
         }
-        if event.type == .keyDown, event.keyCode == 36,
-           event.modifierFlags.intersection([.command, .control, .option, .shift]).isEmpty {
-            returnPressed = true
-            return
-        }
-        if event.type == .keyUp, event.keyCode == 36, returnPressed {
-            returnPressed = false
-            replaceAction?()
+        if event.type == .keyDown, event.charactersIgnoringModifiers?.lowercased() == "c",
+           event.modifierFlags.intersection([.command, .control, .option, .shift]) == [.command, .shift] {
+            copyAction?()
             return
         }
         super.sendEvent(event)
+    }
+}
+
+/// Quartz marks F-keys and navigation keys with the same flag as the physical Fn modifier.
+/// The recorder and HID router normalize that flag using the actual key code.
+enum AIShortcutKeyboardModifiers {
+    private static let functionAndNavigationKeys = Set([
+        kVK_F1, kVK_F2, kVK_F3, kVK_F4, kVK_F5, kVK_F6, kVK_F7, kVK_F8, kVK_F9, kVK_F10,
+        kVK_F11, kVK_F12, kVK_F13, kVK_F14, kVK_F15, kVK_F16, kVK_F17, kVK_F18, kVK_F19, kVK_F20,
+        kVK_LeftArrow, kVK_RightArrow, kVK_DownArrow, kVK_UpArrow,
+        kVK_Home, kVK_End, kVK_PageUp, kVK_PageDown, kVK_ForwardDelete
+    ].map { UInt32($0) })
+
+    static func normalized(keyCode: UInt32, flags: CGEventFlags) -> UInt32? {
+        guard !flags.contains(.maskHelp) else { return nil }
+        if flags.contains(.maskSecondaryFn), !functionAndNavigationKeys.contains(keyCode) { return nil }
+        var modifiers: UInt32 = 0
+        if flags.contains(.maskCommand) { modifiers |= UInt32(cmdKey) }
+        if flags.contains(.maskControl) { modifiers |= UInt32(controlKey) }
+        if flags.contains(.maskAlternate) { modifiers |= UInt32(optionKey) }
+        if flags.contains(.maskShift) { modifiers |= UInt32(shiftKey) }
+        return modifiers
+    }
+}
+
+enum AIShortcutKeyDecision: Equatable {
+    case pass
+    case consume
+    case invoke(String)
+}
+
+/// Pure keyboard routing keeps normal typing and recorder input outside the action flow.
+struct AIShortcutKeyRouter {
+    private var pressedKeys: Set<UInt32> = []
+    var hasPressedKeys: Bool { !pressedKeys.isEmpty }
+
+    static func configurationError(for actions: [AIShortcutAction]) -> String? {
+        var combinations: Set<String> = []
+        for action in actions {
+            if action.isCustom && action.keyCode == 0 && action.modifiers == 0 { continue }
+            guard AIShortcutAction.isValidGlobalShortcut(keyCode: action.keyCode, modifiers: action.modifiers) else {
+                return "Há atalhos sem uma combinação válida. Grave as teclas nos Ajustes."
+            }
+            let combination = "\(action.keyCode):\(action.modifiers)"
+            guard combinations.insert(combination).inserted else {
+                return "Há atalhos com a mesma combinação. Altere as teclas nos Ajustes."
+            }
+        }
+        return nil
+    }
+
+    mutating func route(keyCode: UInt32, modifiers: UInt32, isKeyDown: Bool, isKeyUp: Bool,
+                        isRepeat: Bool = false, hasAdditionalModifiers: Bool = false,
+                        bindings: [AIShortcutAction], enabled: Bool, isRecording: Bool) -> AIShortcutKeyDecision {
+        // Releases and repeats belong to the original consumed press, even if settings changed meanwhile.
+        if isKeyUp, pressedKeys.remove(keyCode) != nil { return .consume }
+        if isKeyDown, pressedKeys.contains(keyCode) { return .consume }
+        guard isKeyDown, !isRepeat, enabled, !isRecording, !hasAdditionalModifiers,
+              AIShortcutAction.isValidGlobalShortcut(keyCode: keyCode, modifiers: modifiers) else { return .pass }
+        let matchingActions = bindings.filter { $0.keyCode == keyCode && $0.modifiers == modifiers }
+        guard matchingActions.count == 1, let action = matchingActions.first else { return .pass }
+        pressedKeys.insert(keyCode)
+        return .invoke(action.id)
     }
 }
 
@@ -473,7 +626,7 @@ private struct AISelectedText {
     }
 
     var canReplace: Bool {
-        guard let element, selectionRange != nil, window != nil,
+        guard let element, originalValue != nil, selectionRange != nil, window != nil,
               let role = Self.attribute(kAXRoleAttribute, of: element) as? String,
               [kAXTextAreaRole, kAXTextFieldRole, kAXComboBoxRole].contains(role),
               Self.attribute(kAXSubroleAttribute, of: element) as? String != kAXSecureTextFieldSubrole else { return false }
@@ -493,40 +646,102 @@ private struct AISelectedText {
             if NSWorkspace.shared.frontmostApplication?.processIdentifier == application.processIdentifier { break }
             try await Task.sleep(nanoseconds: 20_000_000)
         }
-        // Restore AX focus only. Selection and original value are checked again before writing.
+        // Re-focusing an already focused Chrome field can reset a partial selection.
+        if let focused = Self.focusedElement(), CFEqual(focusedAtCapture, focused) { return }
+        guard NSWorkspace.shared.frontmostApplication?.processIdentifier == application.processIdentifier,
+              let activeWindow = Self.attribute(kAXFocusedWindowAttribute, of: AXUIElementCreateApplication(application.processIdentifier)),
+              CFEqual(window, activeWindow) else { throw AISelectionError.selectionChanged }
         AXUIElementSetAttributeValue(focusedAtCapture, kAXFocusedAttribute as CFString, kCFBooleanTrue)
+        for _ in 0..<12 {
+            if let focused = Self.focusedElement(), CFEqual(focused, focusedAtCapture) { return }
+            try await Task.sleep(nanoseconds: 25_000_000)
+        }
+        throw AISelectionError.selectionChanged
+    }
+
+    private func validateTarget(_ element: AXUIElement) throws {
+        guard NSWorkspace.shared.frontmostApplication?.processIdentifier == application.processIdentifier,
+              let focused = Self.focusedElement(), CFEqual(focusedAtCapture, focused),
+              !Self.isSecure(focused), !Self.isSecure(element),
+              let window, let currentWindow = Self.attribute(kAXWindowAttribute, of: element), CFEqual(window, currentWindow),
+              let currentRange = Self.attribute(kAXSelectedTextRangeAttribute, of: element),
+              let selectionRange, CFEqual(selectionRange, currentRange),
+              Self.selectedText(in: element) == text,
+              Self.attribute(kAXValueAttribute, of: element) as? String == originalValue else {
+            throw AISelectionError.selectionChanged
+        }
     }
 
     func replace(with replacement: String) async throws {
         guard AXIsProcessTrusted() else { throw AISelectionError.accessibility }
-        guard canReplace else { throw AISelectionError.pasteUnavailable }
-        guard NSWorkspace.shared.frontmostApplication?.processIdentifier == application.processIdentifier,
-              let element, let focused = Self.focusedElement(), CFEqual(focusedAtCapture, focused),
-              let window, let currentWindow = Self.attribute(kAXWindowAttribute, of: element), CFEqual(window, currentWindow),
-              let currentRange = Self.attribute(kAXSelectedTextRangeAttribute, of: element),
-              let selectionRange, CFEqual(selectionRange, currentRange),
-              Self.selectedText(in: element) == text else {
-            throw AISelectionError.selectionChanged
-        }
-        if let originalValue, Self.attribute(kAXValueAttribute, of: element) as? String != originalValue {
-            throw AISelectionError.selectionChanged
-        }
-        if Self.isWritable(kAXSelectedTextAttribute, of: element),
-           AXUIElementSetAttributeValue(element, kAXSelectedTextAttribute as CFString, replacement as CFString) == .success {
-            return
-        }
-        // A full-value AX replacement is available only for a verified editable text field.
-        // Read-only selections retain the result panel for manual copying.
-        guard let originalValue, CFGetTypeID(selectionRange) == AXValueGetTypeID(),
-              Self.isWritable(kAXValueAttribute, of: element) else { throw AISelectionError.pasteUnavailable }
+        guard canReplace, let element, let originalValue, let selectionRange,
+              CFGetTypeID(selectionRange) == AXValueGetTypeID() else { throw AISelectionError.pasteUnavailable }
+        try validateTarget(element)
         var range = CFRange()
         guard AXValueGetValue(selectionRange as! AXValue, .cfRange, &range),
-              let replacementValue = AIShortcutPrompt.replacingSelection(in: originalValue, range: range,
-                                                                         selectedText: text, replacement: replacement),
-              AXUIElementSetAttributeValue(element, kAXValueAttribute as CFString, replacementValue as CFString) == .success,
-              Self.attribute(kAXValueAttribute, of: element) as? String == replacementValue else {
-            throw AISelectionError.pasteUnavailable
+              let expected = AIShortcutPrompt.replacingSelection(in: originalValue, range: range,
+                                                                 selectedText: text, replacement: replacement)
+        else { throw AISelectionError.selectionChanged }
+        if expected == originalValue { return }
+
+        // Chrome web controls can report a successful AXSelectedText write without
+        // changing the DOM. Use an idempotent full-value write for plain controls and
+        // the editor's native range paste for rich content; issue just one edit.
+        let chromeWebField = application.bundleIdentifier == "com.google.Chrome"
+            && Self.attribute("ChromeAXNodeId", of: element) != nil
+        if !chromeWebField, Self.isWritable(kAXSelectedTextAttribute, of: element),
+           AXUIElementSetAttributeValue(element, kAXSelectedTextAttribute as CFString, replacement as CFString) == .success {
+            guard try await Self.waitForEdit(element, original: originalValue, expected: expected)
+            else { throw AISelectionError.pasteUnavailable }
+            return
         }
+        try validateTarget(element)
+        let children = Self.attribute(kAXChildrenAttribute, of: element) as? [AXUIElement]
+        if children?.isEmpty == true && Self.isWritable(kAXValueAttribute, of: element) {
+            guard AXUIElementSetAttributeValue(element, kAXValueAttribute as CFString, expected as CFString) == .success,
+                  try await Self.waitForEdit(element, original: originalValue, expected: expected)
+            else { throw AISelectionError.pasteUnavailable }
+            return
+        }
+        guard let paste = nativePasteMenuItem() else { throw AISelectionError.pasteUnavailable }
+        try await AIShortcutPasteboard.withReplacement(replacement) {
+            try Task.checkCancellation()
+            try validateTarget(element)
+            guard AXUIElementPerformAction(paste, kAXPressAction as CFString) == .success,
+                  try await Self.waitForEdit(element, original: originalValue, expected: expected)
+            else { throw AISelectionError.pasteUnavailable }
+        }
+    }
+
+    private func nativePasteMenuItem() -> AXUIElement? {
+        let app = AXUIElementCreateApplication(application.processIdentifier)
+        guard let value = Self.attribute(kAXMenuBarAttribute, of: app), CFGetTypeID(value) == AXUIElementGetTypeID()
+        else { return nil }
+        let menuBar = value as! AXUIElement
+        let topLevel = Self.attribute(kAXChildrenAttribute, of: menuBar) as? [AXUIElement] ?? []
+        for entry in topLevel {
+            let menus = Self.attribute(kAXChildrenAttribute, of: entry) as? [AXUIElement] ?? []
+            for menu in menus {
+                let commands = Self.attribute(kAXChildrenAttribute, of: menu) as? [AXUIElement] ?? []
+                // Select the editor's standard Command+V item independent of UI language.
+                if let paste = commands.first(where: {
+                    (Self.attribute(kAXMenuItemCmdCharAttribute, of: $0) as? String)?.lowercased() == "v"
+                        && (Self.attribute(kAXMenuItemCmdModifiersAttribute, of: $0) as? NSNumber)?.intValue == 0
+                }) { return paste }
+            }
+        }
+        return nil
+    }
+
+    private static func waitForEdit(_ element: AXUIElement, original: String, expected: String) async throws -> Bool {
+        for attempt in 0...12 {
+            try Task.checkCancellation()
+            let current = attribute(kAXValueAttribute, of: element) as? String
+            if current == expected { return true }
+            guard current == original else { throw AISelectionError.selectionChanged }
+            if attempt < 12 { try await Task.sleep(nanoseconds: 40_000_000) }
+        }
+        return false
     }
 
 

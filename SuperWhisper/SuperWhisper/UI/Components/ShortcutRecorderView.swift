@@ -7,6 +7,8 @@ import Carbon.HIToolbox
 struct ShortcutRecorderView: View {
     @Binding var keyCode: UInt32
     @Binding var modifiers: UInt32
+    var onRecordingChanged: (Bool) -> Void = { _ in }
+    var onShortcutRecorded: ((UInt32, UInt32) -> Void)? = nil
     @State private var isRecording = false
     @State private var isHovering = false
     @State private var liveModifiers: NSEvent.ModifierFlags = []
@@ -15,7 +17,7 @@ struct ShortcutRecorderView: View {
     @State private var flagsMonitor: Any?
 
     var displayString: String {
-        shortcutString(keyCode: keyCode, modifiers: modifiers)
+        Self.displayString(keyCode: keyCode, modifiers: modifiers)
     }
 
     var body: some View {
@@ -66,7 +68,7 @@ struct ShortcutRecorderView: View {
                     // Display current shortcut
                     VStack(spacing: AppSpacing.xs) {
                         Text(displayString)
-                            .font(.system(size: 28, weight: .medium, design: .rounded))
+                            .font(.system(size: keyCode == 0 && modifiers == 0 ? 18 : 28, weight: .medium, design: .rounded))
                             .foregroundColor(showSavedFeedback ? AppColors.success : AppColors.textPrimary)
 
                         if showSavedFeedback {
@@ -97,6 +99,7 @@ struct ShortcutRecorderView: View {
             // H8: Clean up event monitors if view is dismissed during recording
             .onDisappear {
                 stopMonitors()
+                onRecordingChanged(false)
             }
 
             // Helper text
@@ -111,6 +114,7 @@ struct ShortcutRecorderView: View {
 
     private func startRecording() {
         isRecording = true
+        onRecordingChanged(true)
         liveModifiers = []
 
         // Monitor flags changes (to show live modifier preview)
@@ -143,8 +147,14 @@ struct ShortcutRecorderView: View {
             }
 
             // Accept the shortcut
+            guard let carbonModifiers = AIShortcutKeyboardModifiers.normalized(
+                keyCode: eventKeyCode, flags: CGEventFlags(rawValue: UInt64(event.modifierFlags.rawValue))) else {
+                NSSound.beep()
+                return nil
+            }
             self.keyCode = eventKeyCode
-            self.modifiers = pressedMods.carbonFlags
+            self.modifiers = carbonModifiers
+            onShortcutRecorded?(eventKeyCode, carbonModifiers)
             finishRecording()
             return nil
         }
@@ -153,6 +163,7 @@ struct ShortcutRecorderView: View {
     private func finishRecording() {
         stopMonitors()
         isRecording = false
+        onRecordingChanged(false)
         liveModifiers = []
 
         // Show saved feedback
@@ -169,6 +180,7 @@ struct ShortcutRecorderView: View {
     private func cancelRecording() {
         stopMonitors()
         isRecording = false
+        onRecordingChanged(false)
         liveModifiers = []
     }
 
@@ -194,7 +206,8 @@ struct ShortcutRecorderView: View {
         return parts.joined()
     }
 
-    private func shortcutString(keyCode: UInt32, modifiers: UInt32) -> String {
+    static func displayString(keyCode: UInt32, modifiers: UInt32) -> String {
+        if keyCode == 0 && modifiers == 0 { return "Sem combinação" }
         var parts: [String] = []
         if modifiers & UInt32(controlKey) != 0 { parts.append("⌃") }
         if modifiers & UInt32(optionKey) != 0 { parts.append("⌥") }
@@ -207,7 +220,7 @@ struct ShortcutRecorderView: View {
         return parts.joined()
     }
 
-    private func keyCodeToString(_ keyCode: UInt32) -> String {
+    private static func keyCodeToString(_ keyCode: UInt32) -> String {
         let mapping: [UInt32: String] = [
             // Letters
             0: "A", 1: "S", 2: "D", 3: "F", 4: "H", 5: "G", 6: "Z", 7: "X",

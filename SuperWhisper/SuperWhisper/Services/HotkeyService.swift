@@ -1,5 +1,6 @@
 import Carbon.HIToolbox
 import AppKit
+import Combine
 
 /// Global pointer used by the Carbon event handler callback to invoke our Swift closure.
 private var hotkeyServiceInstance: HotkeyService?
@@ -10,7 +11,9 @@ private func carbonHotkeyHandler(
     event: EventRef?,
     userData: UnsafeMutableRawPointer?
 ) -> OSStatus {
+    guard !AIShortcutPreferences.shared.isRecordingShortcut else { return noErr }
     DispatchQueue.main.async {
+        guard !AIShortcutPreferences.shared.isRecordingShortcut else { return }
         hotkeyServiceInstance?.onHotkeyPressed?()
     }
     return noErr
@@ -33,12 +36,20 @@ class HotkeyService {
 
     // Custom user hotkey (id: 2)
     private var customHotkeyRef: EventHotKeyRef?
+    private var shortcutRecordingSubscription: AnyCancellable?
 
     /// Called when any registered hotkey is pressed.
     var onHotkeyPressed: (() -> Void)?
 
     init(settingsService: SettingsService) {
         self.settingsService = settingsService
+        shortcutRecordingSubscription = AIShortcutPreferences.shared.$isRecordingShortcut.dropFirst().sink { [weak self] recording in
+            if recording {
+                self?.unregister()
+            } else {
+                DispatchQueue.main.async { [weak self] in self?.register() }
+            }
+        }
     }
 
     deinit {
@@ -49,6 +60,7 @@ class HotkeyService {
     /// Register both global hotkeys (F5 + custom).
     func register() {
         unregister()
+        guard !AIShortcutPreferences.shared.isRecordingShortcut else { return }
 
         // Store reference so the C callback can reach us
         hotkeyServiceInstance = self
@@ -96,7 +108,7 @@ class HotkeyService {
 
             // Skip if the custom hotkey IS F5 with no modifiers (already handled above)
             let isF5 = keyCode == 96 && modifiers == 0
-            if !isF5 {
+            if !isF5 || !settingsService.forceF5DictationKey {
                 print("🎹 Registering custom hotkey: keyCode=\(keyCode), modifiers=\(modifiers)")
                 let customID = EventHotKeyID(signature: fourCharCode("SWCU"), id: 2)
                 let carbonMods = carbonModifierFlags(from: modifiers)
