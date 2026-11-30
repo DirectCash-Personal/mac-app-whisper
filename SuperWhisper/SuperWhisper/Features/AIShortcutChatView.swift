@@ -42,6 +42,15 @@ struct AIShortcutChatView: View {
         state.turns.contains { $0.role == "assistant" && !$0.text.isEmpty }
     }
 
+    private func userMessage(_ text: String) -> some View {
+        Text(text)
+            .font(.system(size: 14))
+            .lineSpacing(4)
+            .textSelection(.enabled)
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .fixedSize(horizontal: false, vertical: true)
+    }
+
     var body: some View {
         VStack(spacing: 0) {
             HStack(alignment: .top, spacing: 12) {
@@ -70,10 +79,15 @@ struct AIShortcutChatView: View {
                     LazyVStack(alignment: .leading, spacing: 20) {
                         ForEach(state.turns) { turn in
                             VStack(alignment: .leading, spacing: 6) {
-                                Text(turn.role == "assistant" ? "IA" : "Você")
-                                    .font(.system(size: 11, weight: .semibold))
-                                    .foregroundStyle(.secondary)
-                                if turn.role == "assistant" {
+                                if turn.id == state.turns.first?.id && turn.role == "user" {
+                                    DisclosureGroup("Entrada inicial") {
+                                        userMessage(turn.text)
+                                    }
+                                    .font(.system(size: 12, weight: .semibold))
+                                } else if turn.role == "assistant" {
+                                    Text("IA")
+                                        .font(.system(size: 11, weight: .semibold))
+                                        .foregroundStyle(.secondary)
                                     AIShortcutMarkdownView(source: turn.text)
                                     HStack(alignment: .top, spacing: 12) {
                                         if let modelSummary = turn.modelSummary {
@@ -87,12 +101,10 @@ struct AIShortcutChatView: View {
                                     .foregroundStyle(.secondary)
                                     .textSelection(.enabled)
                                 } else {
-                                    Text(turn.text)
-                                        .font(.system(size: 14))
-                                        .lineSpacing(4)
-                                        .textSelection(.enabled)
-                                        .frame(maxWidth: .infinity, alignment: .leading)
-                                        .fixedSize(horizontal: false, vertical: true)
+                                    Text("Você")
+                                        .font(.system(size: 11, weight: .semibold))
+                                        .foregroundStyle(.secondary)
+                                    userMessage(turn.text)
                                 }
                             }
                             .id(turn.id)
