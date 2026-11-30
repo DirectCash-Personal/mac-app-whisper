@@ -2,6 +2,41 @@ import XCTest
 @testable import SuperWhisper
 
 final class AIShortcutPromptTests: XCTestCase {
+    func testMissingSelectionNeverReadsUnrelatedClipboard() {
+        var clipboardReads = 0
+        XCTAssertThrowsError(try AIShortcutPrompt.prepare(template: "Corrija {selection}", selection: nil) {
+            clipboardReads += 1
+            return "texto de outra pessoa"
+        })
+        XCTAssertEqual(clipboardReads, 0)
+    }
+
+    func testMissingSelectionWithBothMarkersRejectsBeforeReadingClipboard() {
+        var clipboardReads = 0
+        XCTAssertThrowsError(try AIShortcutPrompt.prepare(template: "{selection} {clipboard}", selection: "") {
+            clipboardReads += 1
+            return "texto alheio"
+        })
+        XCTAssertEqual(clipboardReads, 0)
+    }
+
+    func testClipboardOnlyTemplateUsesOnlyExplicitClipboardSource() throws {
+        var clipboardReads = 0
+        let prompt = try AIShortcutPrompt.prepare(template: "Revise {clipboard}", selection: nil) {
+            clipboardReads += 1
+            return "conteúdo escolhido"
+        }
+        XCTAssertEqual(prompt, "Revise conteúdo escolhido")
+        XCTAssertEqual(clipboardReads, 1)
+        XCTAssertFalse(AIShortcutPrompt.requiresSelection(template: "Revise {clipboard}"))
+    }
+
+    func testUTF16SourceRejectsMissingAndOutOfBoundsRanges() {
+        XCTAssertNil(AIShortcutPrompt.selection(in: "texto alheio", range: CFRange(location: 0, length: 0)))
+        XCTAssertNil(AIShortcutPrompt.selection(in: "texto", range: CFRange(location: Int.max, length: 1)))
+        XCTAssertEqual(AIShortcutPrompt.selection(in: "texto ação", range: CFRange(location: 6, length: 4)), "ação")
+    }
+
     func testReplacementPreservesTextOutsideUTF16Selection() {
         let originalValue = "Antes ação depois"
         let range = (originalValue as NSString).range(of: "ação")
