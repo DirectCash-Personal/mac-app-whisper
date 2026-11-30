@@ -5,25 +5,25 @@ final class AIShortcutReplyMetadataTests: XCTestCase {
     func testReturnedModelAndEffortOverrideRequestedLabels() {
         let metadata = AIShortcutReplyMetadata(modelID: "resolved-model-123", effort: "medium",
                                               requestedModel: "model-alias", requestedEffort: "high")
-        XCTAssertEqual(metadata.modelSummary, "Modelo: resolved-model-123")
-        XCTAssertEqual(metadata.effortSummary, "Esforço: medium")
+        XCTAssertEqual(metadata.modelSummary, "resolved-model-123")
+        XCTAssertEqual(metadata.effortSummary, "medium")
     }
 
-    func testMissingReportedEffortDoesNotClaimRequestedValueWasApplied() {
+    func testMissingReportedEffortUsesCompactRequestedValue() {
         let metadata = AIShortcutReplyMetadata(modelID: "model-123", effort: nil,
                                               requestedModel: "alias", requestedEffort: "high")
-        XCTAssertEqual(metadata.effortSummary, "Esforço: não informado pelo provedor (solicitado high)")
+        XCTAssertEqual(metadata.effortSummary, "high")
     }
 
     func testMissingRequestedAndReportedEffortShowsModelDefault() {
         let metadata = AIShortcutReplyMetadata(modelID: "model-123", effort: nil,
                                               requestedModel: "alias", requestedEffort: "")
-        XCTAssertEqual(metadata.effortSummary, "Esforço: padrão do modelo")
+        XCTAssertEqual(metadata.effortSummary, "Padrão")
     }
 
-    func testMissingModelDoesNotPresentAliasAsConfirmedProviderModel() {
+    func testMissingReportedModelUsesCompactRequestedModel() {
         let metadata = AIShortcutReplyMetadata(modelID: " ", effort: "",
                                               requestedModel: "model-alias", requestedEffort: "")
-        XCTAssertEqual(metadata.modelSummary, "Modelo: não informado pelo provedor (solicitado model-alias)")
+        XCTAssertEqual(metadata.modelSummary, "model-alias")
     }
 }

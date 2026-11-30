@@ -49,7 +49,12 @@ final class AIShortcutController: NSObject, NSWindowDelegate {
             }
         }
         actionsSubscription = preferences.$actions.removeDuplicates().sink { [weak self] actions in
-            Task { @MainActor in self?.updateBindingStatus(actions) }
+            Task { @MainActor in
+                self?.updateBindingStatus(actions)
+                if let action = self?.conversation?.action {
+                    self?.updateRegenerationModels(model: action.model, anthropic: action.anthropic)
+                }
+            }
         }
         enabledSubscription = preferences.$enabled.removeDuplicates().sink { [weak self] enabled in
             Task { @MainActor in self?.register(enabled: enabled) }
@@ -162,8 +167,10 @@ final class AIShortcutController: NSObject, NSWindowDelegate {
         guard preferences.enabled, !preferences.isRecordingShortcut, !stopped else { return }
         invalidateConversation()
         guard let action = preferences.action(for: actionID) else { return }
-        chatState.modelSummary = "\(action.anthropic ? "Anthropic" : "OpenAI") · \(action.model)"
-        chatState.effortSummary = action.effort.isEmpty ? "Padrão do modelo" : action.effort
+        let initialMetadata = AIShortcutReplyMetadata(modelID: nil, effort: nil,
+                                                     requestedModel: action.model, requestedEffort: action.effort)
+        chatState.modelSummary = initialMetadata.modelSummary
+        chatState.effortSummary = initialMetadata.effortSummary
         sourceApplication = NSWorkspace.shared.frontmostApplication
         guard !action.prompt.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
             showMessage("Configure o prompt de \(action.title) em Ajustes > Atalhos de IA.")
@@ -186,6 +193,7 @@ final class AIShortcutController: NSObject, NSWindowDelegate {
                                                        transcript: AIShortcutChatTranscript(initialPrompt: prompt))
             chatState.turns = [AIShortcutChatTurn(role: "user", text: selection?.text ?? explicitClipboard)]
             chatState.canReplace = false
+            updateRegenerationModels(model: action.model, anthropic: action.anthropic)
             showPanel(title: action.title, focusResult: action.outputMode == "preview")
             sendPendingQuestion()
         } catch {
@@ -199,6 +207,8 @@ final class AIShortcutController: NSObject, NSWindowDelegate {
         executionTask = nil
         replacementTask = nil
         conversation = nil
+        chatState.canRegenerate = false
+        chatState.selectableModels = []
         capturedSelection = nil
         generatedText = nil
         chatState.turns = []
@@ -223,35 +233,89 @@ final class AIShortcutController: NSObject, NSWindowDelegate {
     }
 
     private func sendPendingQuestion() {
-        guard executionTask == nil, let requestConversation = conversation,
-              requestConversation.transcript.awaitingReply, !stopped else { return }
-        let sessionID = requestConversation.transcript.id
-        let firstTurn = requestConversation.transcript.messages.count == 1
+        guard let currentConversation = conversation, currentConversation.transcript.awaitingReply else { return }
+        executeReply(AIShortcutReplyRequest(sessionID: currentConversation.transcript.id,
+                                           action: currentConversation.action, apiKey: currentConversation.apiKey,
+                                           messages: currentConversation.transcript.messages, regenerating: false))
+    }
+
+    private func regenerateLastAnswer(using choice: AIShortcutChatModelChoice) {
+        guard executionTask == nil, replacementTask == nil, let currentConversation = conversation,
+              let messages = currentConversation.transcript.messagesForRegeneration else { return }
+        let action = AIShortcutRegenerationConfiguration.action(replacing: currentConversation.action,
+                                                                model: choice.model, anthropic: choice.anthropic)
+        guard let apiKey = preferences.apiKey(for: action, settings: settings), !apiKey.isEmpty else {
+            chatState.error = "Configure a chave de API do modelo escolhido em Ajustes > Atalhos de IA."
+            chatState.canRetry = false
+            return
+        }
+        let request = AIShortcutReplyRequest(sessionID: currentConversation.transcript.id,
+                                            action: action, apiKey: apiKey, messages: messages, regenerating: true)
+        executeReply(request)
+    }
+
+    private func updateRegenerationModels(model: String, anthropic: Bool) {
+        var models = chatState.selectableModels
+        for providerIsAnthropic in [false, true] {
+            models.append(contentsOf: AIActionClient.availableModels(anthropic: providerIsAnthropic).map {
+                AIShortcutChatModelChoice(model: $0, anthropic: providerIsAnthropic)
+            })
+        }
+        models.append(contentsOf: preferences.actions.map {
+            AIShortcutChatModelChoice(model: $0.model, anthropic: $0.anthropic)
+        })
+        models.append(AIShortcutChatModelChoice(model: model, anthropic: anthropic))
+        var seenModelIDs: Set<String> = []
+        chatState.selectableModels = models.filter {
+            !$0.model.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty && seenModelIDs.insert($0.id).inserted
+        }
+    }
+
+    private func updateRegenerationAvailability() {
+        chatState.canRegenerate = !chatState.isSending && replacementTask == nil
+            && conversation?.transcript.canRegenerate == true
+    }
+
+    private func executeReply(_ request: AIShortcutReplyRequest) {
+        guard executionTask == nil, replacementTask == nil, !stopped,
+              conversation?.transcript.id == request.sessionID else { return }
+        let firstTurn = !request.regenerating && request.messages.count == 1
         chatState.isSending = true
+        chatState.canRegenerate = false
         chatState.error = nil
         chatState.canRetry = false
         executionTask = Task { [weak self] in
             guard let self else { return }
             defer {
-                if self.conversation?.transcript.id == sessionID {
+                if self.conversation?.transcript.id == request.sessionID {
                     self.executionTask = nil
                     self.chatState.isSending = false
+                    self.updateRegenerationAvailability()
                 }
             }
             do {
-                let action = requestConversation.action
-                let reply = try await AIActionClient.reply(messages: requestConversation.transcript.messages,
+                let action = request.action
+                let reply = try await AIActionClient.reply(messages: request.messages,
                                                            model: action.model, effort: action.effort,
-                                                           apiKey: requestConversation.apiKey,
-                                                           anthropic: action.anthropic)
+                                                           apiKey: request.apiKey, anthropic: action.anthropic)
                 try Task.checkCancellation()
-                guard self.conversation?.transcript.id == sessionID else { return }
+                guard self.conversation?.transcript.id == request.sessionID else { return }
+                if request.regenerating {
+                    guard let lastTurn = self.chatState.turns.indices.last,
+                          self.chatState.turns[lastTurn].role == "assistant",
+                          self.conversation?.transcript.replaceLastAnswer(reply.text) == true else { return }
+                    self.chatState.turns[lastTurn].text = reply.text
+                    self.conversation?.action = request.action
+                    self.conversation?.apiKey = request.apiKey
+                } else {
+                    self.conversation?.transcript.appendAnswer(reply.text)
+                    self.chatState.turns.append(AIShortcutChatTurn(role: "assistant", text: reply.text))
+                }
                 let metadata = AIShortcutReplyMetadata(modelID: reply.modelID, effort: reply.effort,
                                                        requestedModel: action.model, requestedEffort: action.effort)
-                self.conversation?.transcript.appendAnswer(reply.text)
-                self.chatState.turns.append(AIShortcutChatTurn(role: "assistant", text: reply.text,
-                                                             modelSummary: metadata.modelSummary,
-                                                             effortSummary: metadata.effortSummary))
+                self.chatState.modelSummary = metadata.modelSummary
+                self.chatState.effortSummary = metadata.effortSummary
+                self.updateRegenerationModels(model: action.model, anthropic: action.anthropic)
                 self.generatedText = reply.text
                 let sameAsSelection = reply.text == self.capturedSelection?.text
                 self.chatState.canReplace = self.capturedSelection?.canReplace == true && !sameAsSelection
@@ -262,11 +326,11 @@ final class AIShortcutController: NSObject, NSWindowDelegate {
                 if firstTurn && action.outputMode == "copy" { self.copyResult(nil) }
                 if firstTurn && action.outputMode == "replace" { await self.replaceResult() }
             } catch {
-                guard !Task.isCancelled, self.conversation?.transcript.id == sessionID else { return }
-                // The pending user turn stays in both transcripts so retry sends it exactly once.
+                guard !Task.isCancelled, self.conversation?.transcript.id == request.sessionID else { return }
+                // Regeneration keeps the previous answer until a new reply succeeds.
                 self.chatState.error = error.localizedDescription
-                self.chatState.canRetry = true
-                self.showPanel(title: requestConversation.action.title)
+                self.chatState.canRetry = !request.regenerating
+                self.showPanel(title: request.action.title)
             }
         }
     }
@@ -314,6 +378,7 @@ final class AIShortcutController: NSObject, NSWindowDelegate {
         panel.appearance = NSAppearance(named: .darkAqua)
         chatState.onSend = { [weak self] in self?.submitFollowUp() }
         chatState.onRetry = { [weak self] in self?.sendPendingQuestion() }
+        chatState.onRegenerate = { [weak self] choice in self?.regenerateLastAnswer(using: choice) }
         chatState.onCopy = { [weak self] in self?.copyResult(nil) }
         chatState.onReplace = { [weak self] in self?.replaceResultClicked() }
         chatState.onClose = { [weak self] in self?.closePanel() }
@@ -348,10 +413,14 @@ final class AIShortcutController: NSObject, NSWindowDelegate {
     @objc private func replaceResultClicked() {
         guard replacementTask == nil, executionTask == nil, chatState.canReplace,
               let sessionID = conversation?.transcript.id else { return }
+        chatState.canRegenerate = false
         replacementTask = Task { [weak self] in
             guard let self else { return }
             defer {
-                if conversation?.transcript.id == sessionID { replacementTask = nil }
+                if conversation?.transcript.id == sessionID {
+                    replacementTask = nil
+                    updateRegenerationAvailability()
+                }
             }
             await replaceResult(restoreSourceFocus: true)
         }
@@ -391,22 +460,40 @@ struct AIShortcutReplyMetadata {
     init(modelID: String?, effort: String?, requestedModel: String, requestedEffort: String) {
         let reportedModel = modelID?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
         let reportedEffort = effort?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
-        modelSummary = reportedModel.isEmpty
-            ? "Modelo: não informado pelo provedor (solicitado \(requestedModel))"
-            : "Modelo: \(reportedModel)"
+        modelSummary = reportedModel.isEmpty ? requestedModel : reportedModel
         if !reportedEffort.isEmpty {
-            effortSummary = "Esforço: \(reportedEffort)"
+            effortSummary = reportedEffort
         } else if requestedEffort.isEmpty {
-            effortSummary = "Esforço: padrão do modelo"
+            effortSummary = "Padrão"
         } else {
-            effortSummary = "Esforço: não informado pelo provedor (solicitado \(requestedEffort))"
+            effortSummary = requestedEffort
         }
     }
 }
 
-private struct AIShortcutChatConversation {
+private struct AIShortcutReplyRequest {
+    let sessionID: UUID
     let action: AIShortcutAction
     let apiKey: String
+    let messages: [AIChatMessage]
+    let regenerating: Bool
+}
+
+enum AIShortcutRegenerationConfiguration {
+    static func action(replacing original: AIShortcutAction, model: String, anthropic: Bool) -> AIShortcutAction {
+        var replacement = original
+        replacement.model = model
+        replacement.anthropic = anthropic
+        if !AIActionClient.availableEfforts(model: model, anthropic: anthropic).contains(original.effort) {
+            replacement.effort = ""
+        }
+        return replacement
+    }
+}
+
+private struct AIShortcutChatConversation {
+    var action: AIShortcutAction
+    var apiKey: String
     var transcript: AIShortcutChatTranscript
 }
 
@@ -418,6 +505,20 @@ struct AIShortcutChatTranscript {
 
     init(initialPrompt: String) {
         messages = [AIChatMessage(role: .user, text: initialPrompt)]
+    }
+
+    var canRegenerate: Bool { !awaitingReply && messages.last?.role == .assistant }
+
+    var messagesForRegeneration: [AIChatMessage]? {
+        guard canRegenerate else { return nil }
+        return Array(messages.dropLast())
+    }
+
+    @discardableResult
+    mutating func replaceLastAnswer(_ answer: String) -> Bool {
+        guard canRegenerate else { return false }
+        messages[messages.count - 1] = AIChatMessage(role: .assistant, text: answer)
+        return true
     }
 
     mutating func appendQuestion(_ question: String) -> Bool {

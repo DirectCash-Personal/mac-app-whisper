@@ -5,15 +5,26 @@ struct AIShortcutChatTurn: Identifiable {
     let id: UUID
     var role: String
     var text: String
-    var modelSummary: String?
-    var effortSummary: String?
 
-    init(id: UUID = UUID(), role: String, text: String, modelSummary: String? = nil, effortSummary: String? = nil) {
+    init(id: UUID = UUID(), role: String, text: String) {
         self.id = id
         self.role = role
         self.text = text
-        self.modelSummary = modelSummary
-        self.effortSummary = effortSummary
+    }
+}
+
+struct AIShortcutChatModelChoice: Identifiable, Equatable {
+    let model: String
+    let anthropic: Bool
+
+    var id: String { "\(anthropic ? "anthropic" : "openai"):\(model)" }
+
+    static var catalog: [AIShortcutChatModelChoice] {
+        [false, true].flatMap { anthropic in
+            AIActionClient.availableModels(anthropic: anthropic).map {
+                AIShortcutChatModelChoice(model: $0, anthropic: anthropic)
+            }
+        }
     }
 }
 
@@ -25,11 +36,14 @@ final class AIShortcutChatState: ObservableObject {
     @Published var error: String?
     @Published var canReplace = false
     @Published var canRetry = false
+    @Published var canRegenerate = false
+    @Published var selectableModels = AIShortcutChatModelChoice.catalog
     @Published var modelSummary = ""
-    @Published var effortSummary = "Padrão do modelo"
+    @Published var effortSummary = "padrão"
     @Published var replacementUnavailableReason = "Texto de página não editável. Use Copiar."
     var onSend: () -> Void = {}
     var onRetry: () -> Void = {}
+    var onRegenerate: (AIShortcutChatModelChoice) -> Void = { _ in }
     var onCopy: () -> Void = {}
     var onReplace: () -> Void = {}
     var onClose: () -> Void = {}
@@ -57,7 +71,7 @@ struct AIShortcutChatView: View {
                 VStack(alignment: .leading, spacing: 3) {
                     Text(state.modelSummary)
                         .font(.system(size: 13, weight: .semibold))
-                    Text(state.effortSummary.isEmpty ? "Padrão do modelo" : state.effortSummary)
+                    Text(state.effortSummary.isEmpty ? "padrão" : state.effortSummary)
                         .font(.system(size: 11))
                         .foregroundStyle(.secondary)
                 }
@@ -89,17 +103,6 @@ struct AIShortcutChatView: View {
                                         .font(.system(size: 11, weight: .semibold))
                                         .foregroundStyle(.secondary)
                                     AIShortcutMarkdownView(source: turn.text)
-                                    HStack(alignment: .top, spacing: 12) {
-                                        if let modelSummary = turn.modelSummary {
-                                            Text(modelSummary)
-                                        }
-                                        if let effortSummary = turn.effortSummary {
-                                            Text(effortSummary)
-                                        }
-                                    }
-                                    .font(.system(size: 10))
-                                    .foregroundStyle(.secondary)
-                                    .textSelection(.enabled)
                                 } else {
                                     Text("Você")
                                         .font(.system(size: 11, weight: .semibold))
@@ -169,6 +172,17 @@ struct AIShortcutChatView: View {
                     Button("Substituir", action: state.onReplace)
                         .disabled(!state.canReplace || !hasResponse || state.isSending)
                         .help(state.canReplace ? "Substituir o texto selecionado" : state.replacementUnavailableReason)
+                    Menu("Gerar novamente") {
+                        Section("OpenAI") {
+                            regenerationOptions(anthropic: false)
+                        }
+                        Section("Anthropic") {
+                            regenerationOptions(anthropic: true)
+                        }
+                    }
+                    .fixedSize()
+                    .disabled(!state.canRegenerate || state.isSending || state.turns.last?.role != "assistant")
+                    .help("Escolha o modelo para gerar novamente a última resposta.")
                     Spacer(minLength: 0)
                     Button("Enviar", action: state.onSend)
                         .buttonStyle(.borderedProminent)
@@ -184,6 +198,15 @@ struct AIShortcutChatView: View {
         .clipShape(RoundedRectangle(cornerRadius: 14))
         .overlay(RoundedRectangle(cornerRadius: 14).strokeBorder(Color.white.opacity(0.14)))
         .preferredColorScheme(.dark)
+    }
+
+    private func regenerationOptions(anthropic: Bool) -> some View {
+        ForEach(state.selectableModels.filter { $0.anthropic == anthropic }) { modelChoice in
+            Button(modelChoice.model) {
+                guard state.canRegenerate, !state.isSending, state.turns.last?.role == "assistant" else { return }
+                state.onRegenerate(modelChoice)
+            }
+        }
     }
 }
 
