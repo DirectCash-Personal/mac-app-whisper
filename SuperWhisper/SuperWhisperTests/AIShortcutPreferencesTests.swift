@@ -1,0 +1,77 @@
+import XCTest
+import Carbon.HIToolbox
+@testable import SuperWhisper
+
+final class AIShortcutPreferencesTests: XCTestCase {
+    private var suiteName: String!
+    private var isolatedDefaults: UserDefaults!
+
+    override func setUp() {
+        super.setUp()
+        suiteName = "SuperWhisper.AIShortcutPreferencesTests.\(UUID().uuidString)"
+        isolatedDefaults = UserDefaults(suiteName: suiteName)!
+    }
+
+    override func tearDown() {
+        isolatedDefaults.removePersistentDomain(forName: suiteName)
+        isolatedDefaults = nil
+        super.tearDown()
+    }
+
+    func testLegacyActionsKeepPromptsModelsEffortAndGainOriginalBindings() throws {
+        let legacy = #"[{"id":"d","title":"Meu atalho","prompt":"Preservar {selection}","model":"modelo-personalizado","effort":"xhigh","anthropic":true,"outputMode":"copy"}]"#
+        isolatedDefaults.set(legacy, forKey: "SW_AIShortcutActions")
+        isolatedDefaults.set(true, forKey: "SW_AIShortcutsEnabled")
+        let preferences = AIShortcutPreferences(defaults: isolatedDefaults)
+        let migrated = try XCTUnwrap(preferences.action(for: "d"))
+        XCTAssertEqual(migrated.title, "Meu atalho")
+        XCTAssertEqual(migrated.prompt, "Preservar {selection}")
+        XCTAssertEqual(migrated.model, "modelo-personalizado")
+        XCTAssertEqual(migrated.effort, "xhigh")
+        XCTAssertTrue(migrated.anthropic)
+        XCTAssertEqual(migrated.outputMode, "copy")
+        XCTAssertEqual(migrated.keyCode, 2)
+        XCTAssertEqual(migrated.modifiers, UInt32(optionKey))
+        XCTAssertEqual(preferences.action(for: "t")?.keyCode, 17)
+        XCTAssertEqual(preferences.action(for: "p")?.keyCode, 35)
+        XCTAssertTrue(preferences.enabled)
+    }
+
+    func testCustomActionAndChangedLegacyBindingSurviveReloadAndDeletion() throws {
+        let preferences = AIShortcutPreferences(defaults: isolatedDefaults)
+        let customID = preferences.createAction()
+        let customIndex = try XCTUnwrap(preferences.actions.firstIndex { $0.id == customID })
+        XCTAssertEqual(preferences.actions[customIndex].keyCode, 0)
+        XCTAssertEqual(preferences.actions[customIndex].modifiers, 0)
+        XCTAssertFalse(AIShortcutAction.isValidGlobalShortcut(keyCode: preferences.actions[customIndex].keyCode,
+                                                            modifiers: preferences.actions[customIndex].modifiers))
+        XCTAssertEqual(ShortcutRecorderView.displayString(keyCode: 0, modifiers: 0), "Sem combinação")
+        preferences.actions[customIndex].prompt = "Prompt particular"
+        preferences.actions[customIndex].model = "custom-model"
+        preferences.actions[customIndex].effort = "max"
+        try preferences.updateShortcut(id: customID, keyCode: 40, modifiers: UInt32(controlKey | shiftKey))
+        try preferences.updateShortcut(id: "d", keyCode: 1, modifiers: UInt32(cmdKey | optionKey))
+
+        let reloaded = AIShortcutPreferences(defaults: isolatedDefaults)
+        XCTAssertEqual(reloaded.actions.count, 4)
+        XCTAssertEqual(reloaded.action(for: customID), preferences.action(for: customID))
+        XCTAssertEqual(reloaded.action(for: "d")?.keyCode, 1)
+        XCTAssertEqual(reloaded.action(for: "d")?.modifiers, UInt32(cmdKey | optionKey))
+        reloaded.removeAction(id: customID)
+        reloaded.removeAction(id: "d")
+        let afterDeletion = AIShortcutPreferences(defaults: isolatedDefaults)
+        XCTAssertNil(afterDeletion.action(for: customID))
+        XCTAssertNotNil(afterDeletion.action(for: "d"))
+    }
+
+    func testConflictingAndUnsafeBindingsAreRejectedWithoutChangingSavedAction() throws {
+        let preferences = AIShortcutPreferences(defaults: isolatedDefaults)
+        let originalAction = preferences.action(for: "d")
+        XCTAssertThrowsError(try preferences.updateShortcut(id: "d", keyCode: 17, modifiers: UInt32(optionKey)))
+        XCTAssertThrowsError(try preferences.updateShortcut(id: "d", keyCode: 18, modifiers: 0))
+        XCTAssertThrowsError(try preferences.updateShortcut(id: "d", keyCode: 18, modifiers: UInt32(shiftKey)))
+        XCTAssertThrowsError(try preferences.updateShortcut(id: "d", keyCode: UInt32.max, modifiers: UInt32(cmdKey)))
+        XCTAssertEqual(preferences.action(for: "d"), originalAction)
+        XCTAssertTrue(AIShortcutAction.isValidGlobalShortcut(keyCode: 0, modifiers: UInt32(optionKey | shiftKey)))
+    }
+}
