@@ -1,5 +1,6 @@
 import XCTest
 import Carbon.HIToolbox
+import Combine
 @testable import SuperWhisper
 
 final class AIShortcutPreferencesTests: XCTestCase {
@@ -43,6 +44,8 @@ final class AIShortcutPreferencesTests: XCTestCase {
         let customIndex = try XCTUnwrap(preferences.actions.firstIndex { $0.id == customID })
         XCTAssertEqual(preferences.actions[customIndex].keyCode, 0)
         XCTAssertEqual(preferences.actions[customIndex].modifiers, 0)
+        XCTAssertFalse(AIShortcutPreferences.actionConflictsWithDictation(action: preferences.actions[customIndex],
+                                                                         keyCode: 0, modifiers: 0, customEnabled: true, forceF5: true))
         XCTAssertFalse(AIShortcutAction.isValidGlobalShortcut(keyCode: preferences.actions[customIndex].keyCode,
                                                             modifiers: preferences.actions[customIndex].modifiers))
         XCTAssertEqual(ShortcutRecorderView.displayString(keyCode: 0, modifiers: 0), "Sem combinação")
@@ -93,5 +96,50 @@ final class AIShortcutPreferencesTests: XCTestCase {
                                                                       customEnabled: true, forceF5: true))
         XCTAssertNoThrow(try preferences.validateDictationBindings(keyCode: 2, modifiers: UInt32(controlKey),
                                                                  customEnabled: true, forceF5: false))
+    }
+
+    func testLegacyEnabledAIReportsCollisionAndKeepsDictationAndAIPreferences() throws {
+        isolatedDefaults.set(2, forKey: "SW_HotkeyKeyCode")
+        isolatedDefaults.set(Int(optionKey), forKey: "SW_HotkeyModifiers")
+        isolatedDefaults.set(true, forKey: "SW_CustomShortcutEnabled")
+        isolatedDefaults.set(true, forKey: "SW_AIShortcutsEnabled")
+        let preferences = AIShortcutPreferences(defaults: isolatedDefaults)
+        XCTAssertTrue(preferences.enabled)
+        XCTAssertTrue(preferences.shortcutStatus.contains("Ação D"))
+        XCTAssertEqual(preferences.action(for: "d")?.keyCode, 2)
+        XCTAssertEqual(preferences.action(for: "d")?.modifiers, UInt32(optionKey))
+        XCTAssertEqual(isolatedDefaults.integer(forKey: "SW_HotkeyModifiers"), Int(optionKey))
+        XCTAssertEqual(preferences.conflictingDictationActions(keyCode: 2, modifiers: UInt32(optionKey),
+                                                              customEnabled: true, forceF5: true).map(\.id), ["d"])
+    }
+
+    func testActivationRejectsLegacyDictationCollisionUntilAIBindingIsChanged() throws {
+        let preferences = AIShortcutPreferences(defaults: isolatedDefaults)
+        XCTAssertThrowsError(try preferences.setEnabled(true, dictationKeyCode: 2, dictationModifiers: UInt32(optionKey),
+                                                       customEnabled: true, forceF5: true))
+        XCTAssertFalse(preferences.enabled)
+        XCTAssertFalse(isolatedDefaults.bool(forKey: "SW_AIShortcutsEnabled"))
+        try preferences.updateShortcut(id: "d", keyCode: 3, modifiers: UInt32(optionKey | cmdKey))
+        try preferences.setEnabled(true, dictationKeyCode: 2, dictationModifiers: UInt32(optionKey), customEnabled: true, forceF5: true)
+        XCTAssertTrue(preferences.enabled)
+    }
+
+    func testRecorderOwnershipTransfersWithoutReleasingAnotherRecorder() {
+        let preferences = AIShortcutPreferences(defaults: isolatedDefaults)
+        let firstOwner = UUID()
+        let secondOwner = UUID()
+        var suspensionStates: [Bool] = []
+        let subscription = preferences.$isRecordingShortcut.dropFirst().sink { suspensionStates.append($0) }
+        preferences.beginRecording(ownerID: firstOwner)
+        XCTAssertEqual(preferences.recordingOwnerID, firstOwner)
+        preferences.beginRecording(ownerID: secondOwner)
+        preferences.endRecording(ownerID: firstOwner)
+        XCTAssertTrue(preferences.isRecordingShortcut)
+        XCTAssertEqual(preferences.recordingOwnerID, secondOwner)
+        preferences.endRecording(ownerID: secondOwner)
+        XCTAssertFalse(preferences.isRecordingShortcut)
+        XCTAssertNil(preferences.recordingOwnerID)
+        XCTAssertEqual(suspensionStates, [true, false])
+        withExtendedLifetime(subscription) {}
     }
 }

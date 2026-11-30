@@ -203,6 +203,19 @@ struct HistoryView: View {
 struct PendingTranscriptionsSection: View {
     @EnvironmentObject var pendingService: PendingTranscriptionService
     @EnvironmentObject var audioPersistence: AudioPersistenceService
+    @State private var activeAudioAlert: PendingAudioAlert?
+
+    private enum PendingAudioAlert: Identifiable {
+        case confirmDeletion(PendingTranscription)
+        case deletionFailed(String)
+
+        var id: String {
+            switch self {
+            case .confirmDeletion(let entry): return entry.id.uuidString
+            case .deletionFailed(let message): return message
+            }
+        }
+    }
 
     var body: some View {
         VStack(alignment: .leading, spacing: AppSpacing.sm) {
@@ -237,6 +250,8 @@ struct PendingTranscriptionsSection: View {
                         .foregroundColor(AppColors.accent)
                     }
                     .buttonStyle(.plain)
+                    .disabled(pendingService.entries.contains { $0.status == .retrying })
+                    .accessibilityLabel("Tentar novamente todas as transcrições pendentes")
                 }
             }
 
@@ -244,9 +259,7 @@ struct PendingTranscriptionsSection: View {
                 PendingEntryRow(entry: entry, onRetry: {
                     retryEntry(id: entry.id)
                 }, onDelete: {
-                    withAnimation(.easeInOut(duration: 0.2)) {
-                        deletePendingWithAudio(entry)
-                    }
+                    activeAudioAlert = .confirmDeletion(entry)
                 })
             }
         }
@@ -259,6 +272,25 @@ struct PendingTranscriptionsSection: View {
                         .stroke(AppColors.error.opacity(0.2), lineWidth: 1)
                 )
         )
+        .alert(item: $activeAudioAlert) { alert in
+            switch alert {
+            case .confirmDeletion(let entry):
+                return Alert(
+                    title: Text("Excluir áudio pendente?"),
+                    message: Text("O áudio \(entry.audioFilename) e sua pendência serão excluídos. Essa gravação ainda não foi transcrita."),
+                    primaryButton: .destructive(Text("Excluir áudio")) {
+                        deletePendingWithAudio(id: entry.id)
+                    },
+                    secondaryButton: .cancel(Text("Cancelar"))
+                )
+            case .deletionFailed(let message):
+                return Alert(
+                    title: Text("Não foi possível excluir o áudio"),
+                    message: Text(message),
+                    dismissButton: .default(Text("OK"))
+                )
+            }
+        }
     }
 
     private func retryEntry(id: UUID) {
@@ -274,10 +306,24 @@ struct PendingTranscriptionsSection: View {
         }
     }
 
-    private func deletePendingWithAudio(_ entry: PendingTranscription) {
+    private func deletePendingWithAudio(id: UUID) {
+        guard let entry = pendingService.entries.first(where: { $0.id == id }),
+              entry.status != .retrying else { return }
         let audioURL = audioPersistence.audioDirectory.appendingPathComponent(entry.audioFilename)
-        audioPersistence.deleteAudio(at: audioURL)
-        pendingService.removePending(id: entry.id)
+        do {
+            if FileManager.default.fileExists(atPath: audioURL.path) {
+                try FileManager.default.removeItem(at: audioURL)
+            }
+            audioPersistence.refreshTotalSize()
+            withAnimation(.easeInOut(duration: 0.2)) {
+                pendingService.removePending(id: id)
+            }
+        } catch {
+            let message = error.localizedDescription
+            DispatchQueue.main.async {
+                activeAudioAlert = .deletionFailed(message)
+            }
+        }
     }
 }
 
@@ -330,7 +376,7 @@ struct PendingEntryRow: View {
 
             Spacer()
 
-            VStack(spacing: AppSpacing.xs) {
+            HStack(spacing: AppSpacing.xs) {
                 // Retry button
                 Button(action: onRetry) {
                     Image(systemName: entry.status == .retrying ? "hourglass" : "arrow.clockwise")
@@ -345,6 +391,7 @@ struct PendingEntryRow: View {
                 .buttonStyle(.plain)
                 .disabled(entry.status == .retrying)
                 .help("Retry transcription")
+                .accessibilityLabel("Tentar novamente a transcrição")
 
                 // Delete button
                 Button(action: onDelete) {
@@ -354,7 +401,9 @@ struct PendingEntryRow: View {
                         .frame(width: 28, height: 28)
                 }
                 .buttonStyle(.plain)
-                .help("Delete pending transcription")
+                .disabled(entry.status == .retrying)
+                .accessibilityLabel("Excluir áudio pendente")
+                .help("Excluir áudio pendente")
             }
         }
         .padding(AppSpacing.sm)
@@ -484,6 +533,7 @@ struct TranscriptionEntryRow: View {
     @ObservedObject var audioPlayer: AudioPlayerManager
     @State private var isRetranscribing = false
     @State private var retranscribeError: String?
+    @State private var isTextExpanded = false
 
     @State private var isHovered: Bool = false
 
@@ -539,8 +589,16 @@ struct TranscriptionEntryRow: View {
                     Text(entry.text)
                         .font(AppTypography.body)
                         .foregroundColor(AppColors.textPrimary)
-                        .lineLimit(3)
+                        .lineLimit(isTextExpanded ? nil : 3)
                         .fixedSize(horizontal: false, vertical: true)
+                        .textSelection(.enabled)
+                    Button(isTextExpanded ? "Recolher texto" : "Ver texto completo") {
+                        isTextExpanded.toggle()
+                    }
+                    .buttonStyle(.plain)
+                    .font(AppTypography.caption)
+                    .foregroundColor(AppColors.accent)
+                    .accessibilityLabel(isTextExpanded ? "Recolher transcrição" : "Expandir transcrição completa")
                 }
 
                 HStack(spacing: AppSpacing.md) {
@@ -555,7 +613,7 @@ struct TranscriptionEntryRow: View {
             Spacer()
 
             // Actions
-            VStack(spacing: AppSpacing.xs) {
+            HStack(spacing: AppSpacing.xs) {
                 // Copy button
                 Button(action: onCopy) {
                     Image(systemName: isCopied ? "checkmark" : "doc.on.doc")
@@ -569,6 +627,7 @@ struct TranscriptionEntryRow: View {
                 }
                 .buttonStyle(.plain)
                 .help("Copy to clipboard")
+                .accessibilityLabel("Copiar transcrição")
 
                 // Retranscribe button (if audio exists)
                 if hasAudio, let onRetranscribe = onRetranscribe {
@@ -593,6 +652,7 @@ struct TranscriptionEntryRow: View {
                     }
                     .buttonStyle(.plain)
                     .disabled(isRetranscribing)
+                    .accessibilityLabel("Transcrever áudio novamente")
                     .help(retranscribeError ?? "Re-transcribe audio")
                     .popover(isPresented: Binding(
                         get: { retranscribeError != nil },
@@ -612,18 +672,15 @@ struct TranscriptionEntryRow: View {
                     }
                 }
 
-                // Delete button (visible on hover)
-                if isHovered {
-                    Button(action: onDelete) {
-                        Image(systemName: "trash")
-                            .font(.system(size: 11))
-                            .foregroundColor(AppColors.error.opacity(0.7))
-                            .frame(width: 28, height: 28)
-                    }
-                    .buttonStyle(.plain)
-                    .help("Remove from history")
-                    .transition(.opacity)
+                Button(role: .destructive, action: onDelete) {
+                    Image(systemName: "trash")
+                        .font(.system(size: 11))
+                        .foregroundColor(AppColors.error.opacity(0.7))
+                        .frame(width: 28, height: 28)
                 }
+                .buttonStyle(.plain)
+                .accessibilityLabel("Remover transcrição do histórico")
+                .help("Remover do histórico")
             }
         }
         .padding(AppSpacing.md)

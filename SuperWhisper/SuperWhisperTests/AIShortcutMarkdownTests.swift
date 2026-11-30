@@ -26,6 +26,15 @@ final class AIShortcutMarkdownTests: XCTestCase {
         ])
     }
 
+    func testMixedListsPreserveDepthAndDedent() {
+        let markdown = "- Publicar\n  1. Assinar\n\t- Validar\n  2. Conferir\n- Arquivar"
+        XCTAssertEqual(AIShortcutMarkdown.blocks(from: markdown), [
+            .bullet("Publicar"), .numbered(marker: "1.", text: "Assinar", depth: 1),
+            .bullet("Validar", depth: 2), .numbered(marker: "2.", text: "Conferir", depth: 1),
+            .bullet("Arquivar")
+        ])
+    }
+
     func testInlineFormattingAndOnlyWebLinks() throws {
         let formatted = AIShortcutMarkdown.inlineText("**Forte** e *itálico*\n[Web](https://example.com) [Arquivo](file:///tmp/private) [App](superwhisper://run)")
         XCTAssertEqual(String(formatted.characters), "Forte e itálico\nWeb Arquivo App")

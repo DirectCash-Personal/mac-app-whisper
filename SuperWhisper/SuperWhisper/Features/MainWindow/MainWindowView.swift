@@ -7,6 +7,8 @@ struct MainWindowView: View {
     @EnvironmentObject var permissionsService: PermissionsService
     @State private var showPermissions = false
 
+    @StateObject private var settingsNavigation = SettingsNavigation()
+
     var body: some View {
         ZStack {
             AppColors.background.ignoresSafeArea()
@@ -46,7 +48,7 @@ struct MainWindowView: View {
                 Divider().opacity(0.1)
 
                 // Settings content
-                SettingsWindow()
+                SettingsWindow(navigation: settingsNavigation)
                     .environmentObject(settingsService)
             }
         }

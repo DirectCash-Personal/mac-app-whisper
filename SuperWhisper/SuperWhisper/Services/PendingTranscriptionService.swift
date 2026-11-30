@@ -38,7 +38,12 @@ class PendingTranscriptionService: ObservableObject {
 
     private let fileURL: URL
 
-    init() {
+    init(fileURL: URL? = nil) {
+        if let fileURL {
+            self.fileURL = fileURL
+            load()
+            return
+        }
         guard let appSupport = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask).first else {
             fatalError("Application Support directory not available")
         }
@@ -59,6 +64,19 @@ class PendingTranscriptionService: ObservableObject {
         )
         entries.insert(entry, at: 0)
         save()
+    }
+
+    /// Main-thread reservation happens before network work can suspend or race another caller.
+    @MainActor
+    func reserveRetry(id: UUID) -> PendingTranscription? {
+        guard let entry = entries.first(where: { $0.id == id }), entry.status != .retrying else { return nil }
+        updateStatus(id: id, status: .retrying)
+        return entry
+    }
+
+    @MainActor
+    var retryableIDs: [UUID] {
+        entries.filter { $0.status != .retrying }.map(\.id)
     }
 
     /// Remove a pending entry (after successful retry or manual delete).

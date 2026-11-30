@@ -1,4 +1,5 @@
 import SwiftUI
+import UserNotifications
 
 /// General settings tab — API key, model, language, behavior toggles.
 /// Matches Stitch "General Settings - SuperWhisper" screen.
@@ -9,14 +10,12 @@ struct GeneralSettingsView: View {
     @EnvironmentObject var updateService: UpdateService
     @State private var apiKeyInput: String = ""
     @State private var isTestingKey: Bool = false
-    @State private var keyTestResult: KeyTestResult?
+    @State private var keyTestResult: APIKeyTestResult?
     @State private var isKeySaved: Bool = false
+    @State private var notificationAuthorization: UNAuthorizationStatus = .notDetermined
     @State private var isEditing: Bool = false
     @State private var testKeyTask: Task<Void, Never>?  // M7: Cancellable task
 
-    enum KeyTestResult {
-        case valid, invalid
-    }
 
     /// Whether the user already has a saved API key and is NOT editing
     private var hasStoredKey: Bool {
@@ -90,7 +89,7 @@ struct GeneralSettingsView: View {
                                 if let result = keyTestResult {
                                     HStack(spacing: AppSpacing.xs) {
                                         Image(systemName: result == .valid ? "checkmark.circle.fill" : "xmark.circle.fill")
-                                        Text(result == .valid ? "Key is valid" : "Key is invalid")
+                                        Text(result.message)
                                     }
                                     .font(AppTypography.caption)
                                     .foregroundColor(result == .valid ? AppColors.success : AppColors.error)
@@ -203,6 +202,24 @@ struct GeneralSettingsView: View {
                             icon: "bell.badge",
                             isOn: $settingsService.showNotification
                         )
+                        .onChange(of: settingsService.showNotification) { _, enabled in
+                            if enabled { requestNotifications() }
+                        }
+                        if settingsService.showNotification && notificationAuthorization != .authorized && notificationAuthorization != .provisional {
+                            HStack {
+                                if notificationAuthorization == .denied {
+                                    Text("Notificações bloqueadas no macOS")
+                                        .font(AppTypography.caption)
+                                    Button("Abrir Ajustes") {
+                                        if let url = URL(string: "x-apple.systempreferences:com.apple.preference.notifications?id=com.superwhisper.app") {
+                                            NSWorkspace.shared.open(url)
+                                        }
+                                    }
+                                } else {
+                                    Button("Permitir notificações") { requestNotifications() }
+                                }
+                            }
+                        }
 
                         ToggleRow(
                             "Play sound on completion",
@@ -313,23 +330,37 @@ struct GeneralSettingsView: View {
             apiKeyInput = settingsService.apiKey ?? ""
             isEditing = !settingsService.hasAPIKey
         }
+        .onAppear { refreshNotificationAuthorization() }
         .onDisappear {
             testKeyTask?.cancel()
         }
     }
 
     // M7: Task is stored and cancelled on view disappear
+    private func refreshNotificationAuthorization() {
+        UNUserNotificationCenter.current().getNotificationSettings { notificationSettings in
+            DispatchQueue.main.async { notificationAuthorization = notificationSettings.authorizationStatus }
+        }
+    }
+
+    private func requestNotifications() {
+        UNUserNotificationCenter.current().requestAuthorization(options: [.alert]) { _, _ in
+            refreshNotificationAuthorization()
+        }
+    }
+
     private func testAPIKey() {
+        testKeyTask?.cancel()
         isTestingKey = true
         keyTestResult = nil
 
         let service = TranscriptionService(settingsService: settingsService)
         testKeyTask = Task {
-            let isValid = await service.testAPIKey(apiKeyInput)
+            let result = await service.testAPIKey(apiKeyInput)
             guard !Task.isCancelled else { return }
             await MainActor.run {
                 isTestingKey = false
-                keyTestResult = isValid ? .valid : .invalid
+                keyTestResult = result
             }
         }
     }

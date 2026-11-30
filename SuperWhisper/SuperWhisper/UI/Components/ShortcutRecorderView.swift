@@ -7,7 +7,8 @@ import Carbon.HIToolbox
 struct ShortcutRecorderView: View {
     @Binding var keyCode: UInt32
     @Binding var modifiers: UInt32
-    var onRecordingChanged: (Bool) -> Void = { _ in }
+    @ObservedObject private var recordingPreferences = AIShortcutPreferences.shared
+    @State private var recorderOwnerID = UUID()
     var onShortcutRecorded: ((UInt32, UInt32) -> Void)? = nil
     @State private var isRecording = false
     @State private var isHovering = false
@@ -98,8 +99,12 @@ struct ShortcutRecorderView: View {
             .animation(AppAnimation.standard, value: liveModifiers.rawValue)
             // H8: Clean up event monitors if view is dismissed during recording
             .onDisappear {
-                stopMonitors()
-                onRecordingChanged(false)
+                cancelRecording()
+            }
+            .onChange(of: recordingPreferences.recordingOwnerID) { _, currentOwnerID in
+                if isRecording && currentOwnerID != recorderOwnerID {
+                    cancelRecording()
+                }
             }
 
             // Helper text
@@ -113,12 +118,13 @@ struct ShortcutRecorderView: View {
     // MARK: - Recording
 
     private func startRecording() {
+        recordingPreferences.beginRecording(ownerID: recorderOwnerID)
         isRecording = true
-        onRecordingChanged(true)
         liveModifiers = []
 
         // Monitor flags changes (to show live modifier preview)
         flagsMonitor = NSEvent.addLocalMonitorForEvents(matching: .flagsChanged) { event in
+            guard recordingPreferences.recordingOwnerID == recorderOwnerID else { return event }
             let relevant: NSEvent.ModifierFlags = [.command, .shift, .option, .control]
             self.liveModifiers = event.modifierFlags.intersection(relevant)
             return event
@@ -126,6 +132,7 @@ struct ShortcutRecorderView: View {
 
         // Monitor key down (to capture the full shortcut)
         keyMonitor = NSEvent.addLocalMonitorForEvents(matching: .keyDown) { event in
+            guard recordingPreferences.recordingOwnerID == recorderOwnerID else { return event }
             // Escape cancels recording
             if event.keyCode == 53 {
                 cancelRecording()
@@ -163,7 +170,7 @@ struct ShortcutRecorderView: View {
     private func finishRecording() {
         stopMonitors()
         isRecording = false
-        onRecordingChanged(false)
+        recordingPreferences.endRecording(ownerID: recorderOwnerID)
         liveModifiers = []
 
         // Show saved feedback
@@ -180,7 +187,7 @@ struct ShortcutRecorderView: View {
     private func cancelRecording() {
         stopMonitors()
         isRecording = false
-        onRecordingChanged(false)
+        recordingPreferences.endRecording(ownerID: recorderOwnerID)
         liveModifiers = []
     }
 
