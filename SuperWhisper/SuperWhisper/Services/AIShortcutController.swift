@@ -901,7 +901,7 @@ struct AISelectedText: AIShortcutTextDestination {
             else { throw AISelectionError.pasteUnavailable }
             return
         }
-        guard let paste = AIShortcutPasteboard.nativePasteMenuItem(for: application.processIdentifier) else { throw AISelectionError.pasteUnavailable }
+        guard let paste = nativePasteMenuItem() else { throw AISelectionError.pasteUnavailable }
         try await AIShortcutPasteboard.withReplacement(replacement) {
             try Task.checkCancellation()
             try validateTarget(element)
@@ -909,6 +909,26 @@ struct AISelectedText: AIShortcutTextDestination {
                   try await Self.waitForEdit(element, original: originalValue, expected: expected)
             else { throw AISelectionError.pasteUnavailable }
         }
+    }
+
+    private func nativePasteMenuItem() -> AXUIElement? {
+        let app = AXUIElementCreateApplication(application.processIdentifier)
+        guard let value = Self.attribute(kAXMenuBarAttribute, of: app), CFGetTypeID(value) == AXUIElementGetTypeID()
+        else { return nil }
+        let menuBar = value as! AXUIElement
+        let topLevel = Self.attribute(kAXChildrenAttribute, of: menuBar) as? [AXUIElement] ?? []
+        for entry in topLevel {
+            let menus = Self.attribute(kAXChildrenAttribute, of: entry) as? [AXUIElement] ?? []
+            for menu in menus {
+                let commands = Self.attribute(kAXChildrenAttribute, of: menu) as? [AXUIElement] ?? []
+                // Select the editor's standard Command+V item independent of UI language.
+                if let paste = commands.first(where: {
+                    (Self.attribute(kAXMenuItemCmdCharAttribute, of: $0) as? String)?.lowercased() == "v"
+                        && (Self.attribute(kAXMenuItemCmdModifiersAttribute, of: $0) as? NSNumber)?.intValue == 0
+                }) { return paste }
+            }
+        }
+        return nil
     }
 
     private static func waitForEdit(_ element: AXUIElement, original: String, expected: String) async throws -> Bool {

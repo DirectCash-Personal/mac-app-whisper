@@ -3,10 +3,11 @@ import SwiftUI
 import Carbon.HIToolbox
 import AVFoundation
 import Sparkle
+import UserNotifications
 
 /// AppDelegate handles global hotkey registration, the floating overlay panel,
 /// and the menu bar status item. The app runs as a menu bar app (no dock icon).
-class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMenuDelegate {
+class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMenuDelegate, UNUserNotificationCenterDelegate {
     /// Shared instance for access from SwiftUI views (NSApp.delegate is wrapped by SwiftUI adapter)
     static private(set) var shared: AppDelegate?
 
@@ -40,6 +41,7 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMenuDele
 
     func applicationDidFinishLaunching(_ notification: Notification) {
         AppDelegate.shared = self
+        if Bundle.main.bundleURL.pathExtension == "app" { UNUserNotificationCenter.current().delegate = self }
         print("SuperWhisper launching...")
 
         // Create services
@@ -262,6 +264,12 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMenuDele
                 button.image = NSImage(systemSymbolName: "waveform", accessibilityDescription: "SuperWhisper")
             }
         }
+    }
+
+    nonisolated func userNotificationCenter(_ center: UNUserNotificationCenter,
+                                            willPresent notification: UNNotification) async -> UNNotificationPresentationOptions {
+        // The sound preference is handled independently at dictation completion.
+        [.banner, .list]
     }
 
     @objc private func startDictationFromMenu() {

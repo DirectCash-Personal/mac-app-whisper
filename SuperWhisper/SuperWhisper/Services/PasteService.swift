@@ -114,14 +114,23 @@ class PasteService {
             try await Self.confirm(expected, at: element)
             return
         }
-        guard let pasteMenuItem = AIShortcutPasteboard.nativePasteMenuItem(for: destination.applicationPID) else { throw DeliveryError.unavailable }
-        try await AIShortcutPasteboard.withReplacement(text) {
-            try Task.checkCancellation()
-            try Self.validate(destination)
-            guard AXUIElementPerformAction(pasteMenuItem, kAXPressAction as CFString) == .success
-            else { throw DeliveryError.unavailable }
-            try await Self.confirm(expected, at: element)
+        // A menu Paste command acts on the application's first responder at dispatch time.
+        // Dictation can finish much later than it started. Only an operation addressed
+        // to this field and range may insert automatically; otherwise offer Copy.
+        var operations: CFArray?
+        guard AXUIElementCopyParameterizedAttributeNames(element, &operations) == .success,
+              (operations as? [String])?.contains("AXTextOperation") == true,
+              let range = Self.attribute("AXSelectedTextMarkerRange", from: element) else {
+            throw DeliveryError.unavailable
         }
+        try Self.validate(destination)
+        let edit = ["AXTextOperationType": "TextOperationReplacePreserveCase",
+                    "AXTextOperationMarkerRanges": [range],
+                    "AXTextOperationReplacementString": text] as CFDictionary
+        var result: CFTypeRef?
+        guard AXUIElementCopyParameterizedAttributeValue(element, "AXTextOperation" as CFString, edit, &result) == .success
+        else { throw DeliveryError.unavailable }
+        try await Self.confirm(expected, at: element)
     }
 
     private static func confirm(_ expected: String, at element: AXUIElement) async throws {
