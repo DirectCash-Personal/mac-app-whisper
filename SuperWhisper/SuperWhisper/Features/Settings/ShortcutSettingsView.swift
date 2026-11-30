@@ -78,7 +78,6 @@ struct ShortcutSettingsView: View {
                         ShortcutRecorderView(
                             keyCode: $keyCode,
                             modifiers: $modifiers,
-                            onRecordingChanged: { aiShortcutPreferences.isRecordingShortcut = $0 },
                             onShortcutRecorded: { recordedKey, recordedModifiers in
                                 applyDictationConfiguration(keyCode: recordedKey, modifiers: recordedModifiers)
                             }
@@ -117,7 +116,6 @@ struct ShortcutSettingsView: View {
             keyCode = settingsService.hotkeyKeyCode
             modifiers = settingsService.hotkeyModifiers
         }
-        .onDisappear { aiShortcutPreferences.isRecordingShortcut = false }
     }
 
     // MARK: - Components

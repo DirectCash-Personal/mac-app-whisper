@@ -146,16 +146,33 @@ struct ProcessingView: View {
 /// Success state — checkmark + "Text pasted ✓".
 /// Matches Stitch "Success Overlay" screen.
 struct SuccessView: View {
-    var body: some View {
-        HStack(spacing: AppSpacing.md) {
-            Image(systemName: "checkmark.circle.fill")
-                .font(.system(size: 24))
-                .foregroundColor(AppColors.success)
+    @EnvironmentObject var appState: AppStateManager
+    @State private var copied = false
 
-            Text("Text pasted ✓")
-                .font(AppTypography.headline)
-                .foregroundColor(AppColors.textPrimary)
+    var body: some View {
+        HStack(spacing: AppSpacing.sm) {
+            Image(systemName: appState.deliveryNeedsCopy ? "doc.text" : "checkmark.circle.fill")
+                .foregroundColor(AppColors.success)
+            Text(appState.completionMessage)
+                .font(AppTypography.caption)
+                .fixedSize(horizontal: false, vertical: true)
+            if appState.deliveryNeedsCopy {
+                Button(copied ? "Copiado" : "Copiar") {
+                    NSPasteboard.general.clearContents()
+                    NSPasteboard.general.setString(appState.transcribedText, forType: .string)
+                    copied = true
+                }
+                .buttonStyle(.bordered)
+            }
+            Button {
+                NotificationCenter.default.post(name: .dismissOverlay, object: nil)
+            } label: {
+                Image(systemName: "xmark")
+            }
+            .buttonStyle(.plain)
+            .accessibilityLabel("Fechar aviso")
         }
+        .onChange(of: appState.transcribedText) { _, _ in copied = false }
     }
 }
 

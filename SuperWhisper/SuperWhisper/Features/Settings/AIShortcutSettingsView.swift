@@ -11,18 +11,23 @@ struct AIShortcutSettingsView: View {
     @State private var credentialsExpanded = false
     @State private var expandedActionIDs: Set<String> = []
     @State private var pendingDeletion: AIShortcutAction?
+    @State private var activationError = ""
 
     var body: some View {
         ScrollView {
             VStack(alignment: .leading, spacing: AppSpacing.lg) {
                 HStack {
-                    Toggle("Atalhos de IA", isOn: $shortcutPreferences.enabled)
+                    Toggle("Atalhos de IA", isOn: Binding(get: { shortcutPreferences.enabled }, set: setShortcutsEnabled))
                         .toggleStyle(.switch)
                     Spacer()
                     Button("Novo atalho", systemImage: "plus") {
                         let createdID = shortcutPreferences.createAction()
                         expandedActionIDs.insert(createdID)
                     }
+                }
+
+                if !activationError.isEmpty {
+                    Text(activationError).font(AppTypography.caption).foregroundStyle(AppColors.error)
                 }
 
                 if !shortcutPreferences.shortcutStatus.isEmpty {
@@ -102,6 +107,18 @@ struct AIShortcutSettingsView: View {
         })
     }
 
+    private func setShortcutsEnabled(_ enabled: Bool) {
+        do {
+            try shortcutPreferences.setEnabled(enabled, dictationKeyCode: settingsService.hotkeyKeyCode,
+                                               dictationModifiers: settingsService.hotkeyModifiers,
+                                               customEnabled: settingsService.customShortcutEnabled,
+                                               forceF5: settingsService.forceF5DictationKey)
+            activationError = ""
+        } catch {
+            activationError = error.localizedDescription
+        }
+    }
+
     private func actionBinding(for shortcutAction: AIShortcutAction) -> Binding<AIShortcutAction> {
         Binding(get: { shortcutPreferences.action(for: shortcutAction.id) ?? shortcutAction }, set: { changedAction in
             guard let actionIndex = shortcutPreferences.actions.firstIndex(where: { $0.id == changedAction.id }) else { return }
@@ -138,9 +155,7 @@ private struct AIShortcutActionEditor: View {
     var body: some View {
         VStack(alignment: .leading, spacing: AppSpacing.sm) {
             HStack(alignment: .center, spacing: AppSpacing.md) {
-                ShortcutRecorderView(keyCode: $recordedKeyCode, modifiers: $recordedModifiers, onRecordingChanged: { recording in
-                    preferences.isRecordingShortcut = recording
-                })
+                ShortcutRecorderView(keyCode: $recordedKeyCode, modifiers: $recordedModifiers)
                 VStack(alignment: .leading, spacing: AppSpacing.sm) {
                     Button("Aplicar atalho") { applyShortcut() }
                     if !shortcutError.isEmpty {
@@ -208,7 +223,6 @@ private struct AIShortcutActionEditor: View {
             recordedKeyCode = shortcutAction.keyCode
             recordedModifiers = shortcutAction.modifiers
         }
-        .onDisappear { preferences.isRecordingShortcut = false }
         .onChange(of: shortcutAction.anthropic) { _, anthropic in
             shortcutAction.model = AIActionClient.availableModels(anthropic: anthropic).first ?? ""
             normalizeEffort()

@@ -32,7 +32,10 @@ struct AIShortcutChatModelChoice: Identifiable, Equatable {
 final class AIShortcutChatState: ObservableObject {
     @Published var turns: [AIShortcutChatTurn] = []
     @Published var draft = ""
+    @Published var hasSession = false
     @Published var isSending = false
+    @Published var requestError: String?
+    @Published var showsSettingsAction = false
     @Published var error: String?
     @Published var canReplace = false
     @Published var canRetry = false
@@ -47,6 +50,11 @@ final class AIShortcutChatState: ObservableObject {
     var onCopy: () -> Void = {}
     var onReplace: () -> Void = {}
     var onClose: () -> Void = {}
+    var onOpenSettings: () -> Void = {}
+
+    var canSend: Bool {
+        hasSession && !isSending && !canRetry && !draft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+    }
 }
 
 struct AIShortcutChatView: View {
@@ -76,7 +84,8 @@ struct AIShortcutChatView: View {
                         .foregroundStyle(.secondary)
                 }
                 .fixedSize(horizontal: false, vertical: true)
-                Spacer(minLength: 0)
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .overlay(ChatWindowDragHandle().accessibilityHidden(true))
                 Button(action: state.onClose) {
                     Image(systemName: "xmark")
                 }
@@ -120,9 +129,9 @@ struct AIShortcutChatView: View {
                                     .foregroundStyle(.secondary)
                             }
                         }
-                        if let error = state.error {
+                        if let requestError = state.requestError {
                             VStack(alignment: .leading, spacing: 8) {
-                                Text(error)
+                                Text(requestError)
                                     .font(.system(size: 12))
                                     .foregroundStyle(Color.red)
                                     .textSelection(.enabled)
@@ -131,6 +140,15 @@ struct AIShortcutChatView: View {
                                         .disabled(state.isSending)
                                 }
                             }
+                        }
+                        if let error = state.error {
+                            Text(error)
+                                .font(.system(size: 12))
+                                .foregroundStyle(Color.red)
+                                .textSelection(.enabled)
+                        }
+                        if state.showsSettingsAction {
+                            Button("Abrir ajustes", action: state.onOpenSettings)
                         }
                         Color.clear.frame(height: 1).id("chat-bottom")
                     }
@@ -149,9 +167,8 @@ struct AIShortcutChatView: View {
             Divider().overlay(Color.white.opacity(0.08))
 
             VStack(spacing: 10) {
-                AIShortcutChatInput(text: $state.draft, isSending: state.isSending) {
-                    guard !state.isSending, !state.canRetry,
-                          !state.draft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { return }
+                AIShortcutChatInput(text: $state.draft, isSending: state.isSending, isEnabled: state.hasSession) {
+                    guard state.canSend else { return }
                     state.onSend()
                 }
                 .frame(height: 76)
@@ -186,7 +203,7 @@ struct AIShortcutChatView: View {
                     Spacer(minLength: 0)
                     Button("Enviar", action: state.onSend)
                         .buttonStyle(.borderedProminent)
-                        .disabled(state.isSending || state.canRetry || state.draft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+                        .disabled(!state.canSend)
                         .help("Return envia. Shift+Return insere uma nova linha.")
                 }
                 .controlSize(.small)
@@ -210,6 +227,20 @@ struct AIShortcutChatView: View {
     }
 }
 
+/// Only the header participates in window movement; message selection and controls
+/// continue to receive their own mouse events.
+private struct ChatWindowDragHandle: NSViewRepresentable {
+    final class DragSurface: NSView {
+        override func acceptsFirstMouse(for event: NSEvent?) -> Bool { true }
+        override func mouseDown(with event: NSEvent) {
+            window?.performDrag(with: event)
+        }
+    }
+
+    func makeNSView(context: Context) -> DragSurface { DragSurface() }
+    func updateNSView(_ nsView: DragSurface, context: Context) {}
+}
+
 private struct AIShortcutChatBlur: NSViewRepresentable {
     func makeNSView(context: Context) -> NSVisualEffectView {
         let visualEffectView = NSVisualEffectView()
@@ -225,6 +256,7 @@ private struct AIShortcutChatBlur: NSViewRepresentable {
 private struct AIShortcutChatInput: NSViewRepresentable {
     @Binding var text: String
     var isSending: Bool
+    var isEnabled: Bool
     var onSubmit: () -> Void
 
     func makeCoordinator() -> Coordinator {
@@ -256,7 +288,8 @@ private struct AIShortcutChatInput: NSViewRepresentable {
         textView.delegate = context.coordinator
         textView.setAccessibilityLabel("Pergunta para a IA")
         textView.onSubmit = onSubmit
-        textView.canTakeInitialFocus = !isSending
+        textView.isEditable = isEnabled
+        textView.canTakeInitialFocus = isEnabled && !isSending
         scrollView.documentView = textView
         return scrollView
     }
@@ -268,7 +301,8 @@ private struct AIShortcutChatInput: NSViewRepresentable {
             textView.string = text
         }
         textView.onSubmit = onSubmit
-        textView.canTakeInitialFocus = !isSending
+        textView.isEditable = isEnabled
+        textView.canTakeInitialFocus = isEnabled && !isSending
         textView.takeInitialFocusIfAvailable()
     }
 

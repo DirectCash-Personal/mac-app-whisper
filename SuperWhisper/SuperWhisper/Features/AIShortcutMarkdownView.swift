@@ -6,8 +6,8 @@ enum AIShortcutMarkdownBlock: Equatable {
     case heading(level: Int, text: String)
     case quote(String)
     case code(language: String, text: String)
-    case bullet(String)
-    case numbered(marker: String, text: String)
+    case bullet(String, depth: Int = 0)
+    case numbered(marker: String, text: String, depth: Int = 0)
     case table([[String]])
 }
 
@@ -17,6 +17,18 @@ enum AIShortcutMarkdown {
         var parsedBlocks: [AIShortcutMarkdownBlock] = []
         var paragraphLines: [String] = []
         var lineIndex = 0
+
+        var listIndentation: [Int] = []
+
+        func depthOfListItem(_ line: String) -> Int {
+            var column = 0
+            for character in line.prefix(while: { $0 == " " || $0 == "\t" }) {
+                column += character == "\t" ? 4 - column % 4 : 1
+            }
+            while let last = listIndentation.last, last > column { listIndentation.removeLast() }
+            if listIndentation.last != column { listIndentation.append(column) }
+            return listIndentation.count - 1
+        }
 
         func flushParagraph() {
             guard !paragraphLines.isEmpty else { return }
@@ -29,6 +41,7 @@ enum AIShortcutMarkdown {
             let trimmedLine = line.trimmingCharacters(in: .whitespaces)
             if trimmedLine.hasPrefix("```") || trimmedLine.hasPrefix("~~~") {
                 flushParagraph()
+                listIndentation.removeAll()
                 let fenceCharacter = trimmedLine.first!
                 let fence = String(trimmedLine.prefix { $0 == fenceCharacter })
                 let language = String(trimmedLine.dropFirst(fence.count)).trimmingCharacters(in: .whitespaces)
@@ -48,6 +61,7 @@ enum AIShortcutMarkdown {
             }
             if lineIndex + 1 < lines.count, line.contains("|"), isTableSeparator(lines[lineIndex + 1]) {
                 flushParagraph()
+                listIndentation.removeAll()
                 var rows = [tableCells(line)]
                 lineIndex += 2
                 while lineIndex < lines.count, lines[lineIndex].contains("|"), !lines[lineIndex].trimmingCharacters(in: .whitespaces).isEmpty {
@@ -61,19 +75,22 @@ enum AIShortcutMarkdown {
                 flushParagraph()
             } else if let headingMatch = trimmedLine.range(of: #"^#{1,6} "#, options: .regularExpression) {
                 flushParagraph()
+                listIndentation.removeAll()
                 let marker = trimmedLine[headingMatch]
                 parsedBlocks.append(.heading(level: marker.count - 1, text: String(trimmedLine[headingMatch.upperBound...])))
             } else if trimmedLine.hasPrefix(">") {
                 flushParagraph()
+                listIndentation.removeAll()
                 parsedBlocks.append(.quote(String(trimmedLine.dropFirst()).trimmingCharacters(in: .whitespaces)))
             } else if trimmedLine.range(of: #"^[-*+] "#, options: .regularExpression) != nil {
                 flushParagraph()
-                parsedBlocks.append(.bullet(String(trimmedLine.dropFirst(2))))
+                parsedBlocks.append(.bullet(String(trimmedLine.dropFirst(2)), depth: depthOfListItem(line)))
             } else if let numberMatch = trimmedLine.range(of: #"^\d+[.)] "#, options: .regularExpression) {
                 flushParagraph()
                 parsedBlocks.append(.numbered(marker: String(trimmedLine[numberMatch]).trimmingCharacters(in: .whitespaces),
-                                              text: String(trimmedLine[numberMatch.upperBound...])))
+                                              text: String(trimmedLine[numberMatch.upperBound...]), depth: depthOfListItem(line)))
             } else {
+                if line.first?.isWhitespace != true { listIndentation.removeAll() }
                 paragraphLines.append(line)
             }
             lineIndex += 1
@@ -168,16 +185,22 @@ struct AIShortcutMarkdownView: View {
             }
             .padding(10)
             .overlay(RoundedRectangle(cornerRadius: 7).strokeBorder(Color.white.opacity(0.13)))
-        case .bullet(let text):
+        case .bullet(let text, let depth):
             HStack(alignment: .top, spacing: 8) {
                 Text("•").accessibilityHidden(true)
                 inline(text)
             }
-        case .numbered(let marker, let text):
+            .padding(.leading, CGFloat(min(depth, 8)) * 16)
+            .accessibilityElement(children: .combine)
+            .accessibilityHint("Nível \(depth + 1) da lista")
+        case .numbered(let marker, let text, let depth):
             HStack(alignment: .top, spacing: 8) {
                 Text(marker).monospacedDigit()
                 inline(text)
             }
+            .padding(.leading, CGFloat(min(depth, 8)) * 16)
+            .accessibilityElement(children: .combine)
+            .accessibilityHint("Nível \(depth + 1) da lista")
         case .table(let rows):
             ScrollView(.horizontal) {
                 Grid(alignment: .topLeading, horizontalSpacing: 16, verticalSpacing: 8) {

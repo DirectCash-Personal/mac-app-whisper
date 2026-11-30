@@ -1,8 +1,28 @@
 import Foundation
 
+struct TranscriptionDeliveryResult {
+    let text: String
+    let model: String
+    let language: String
+}
+
+enum APIKeyTestResult: Equatable {
+    case valid
+    case rejected
+    case inconclusive(String)
+
+    var message: String {
+        switch self {
+        case .valid: return "Chave válida"
+        case .rejected: return "Chave recusada pelo serviço"
+        case .inconclusive(let reason): return "Teste inconclusivo: \(reason)"
+        }
+    }
+}
+
 /// HTTP client for OpenAI audio/transcriptions API with automatic retry and dynamic timeout.
 class TranscriptionService {
-    private let settingsService: SettingsService
+    private let settingsService: SettingsService?
     private let session: URLSession
 
     /// Called during retry attempts: (currentAttempt, maxAttempts).
@@ -11,7 +31,7 @@ class TranscriptionService {
     private let maxRetries = 3
     private let baseBackoffSeconds: [UInt64] = [2, 4, 8]
 
-    init(settingsService: SettingsService, session: URLSession = .shared) {
+    init(settingsService: SettingsService? = nil, session: URLSession = .shared) {
         self.settingsService = settingsService
         self.session = session
     }
@@ -19,23 +39,40 @@ class TranscriptionService {
     /// Transcribes with the selected model, falls back to the model's fallback when it fails for a reason other than
     /// the key, and applies the operator's term corrections.
     func transcribe(audioFileURL: URL) async throws -> String {
-        let selectedModel = settingsService.selectedModel
+        try await transcribeResult(audioFileURL: audioFileURL).text
+    }
+
+    func transcribeResult(audioFileURL: URL) async throws -> TranscriptionDeliveryResult {
+        guard let settingsService else { throw TranscriptionError.noAPIKey }
+        return try await transcribeResult(audioFileURL: audioFileURL, model: settingsService.selectedModel,
+                                          language: settingsService.selectedLanguage,
+                                          vocabularyTerms: settingsService.vocabularyTermList,
+                                          apiKey: settingsService.apiKey ?? "")
+    }
+
+    func transcribeResult(audioFileURL: URL, model selectedModel: TranscriptionModel,
+                          language: TranscriptionLanguage, vocabularyTerms: [String], apiKey: String) async throws -> TranscriptionDeliveryResult {
+        guard !apiKey.isEmpty else { throw TranscriptionError.noAPIKey }
         let rawText: String
+        let effectiveModel: TranscriptionModel
         do {
-            rawText = try await transcribeWithRetry(audioFileURL: audioFileURL, model: selectedModel)
+            rawText = try await transcribeWithRetry(audioFileURL: audioFileURL, model: selectedModel,
+                                                    language: language, vocabularyTerms: vocabularyTerms, apiKey: apiKey)
+            effectiveModel = selectedModel
         } catch {
+            try Task.checkCancellation()
             guard let fallbackModel = selectedModel.fallbackModel, isFallbackWorthyError(error) else { throw error }
-            print("⚠️ \(selectedModel.rawValue) failed (\(error.localizedDescription)); retrying on \(fallbackModel.rawValue)")
-            rawText = try await transcribeWithRetry(audioFileURL: audioFileURL, model: fallbackModel)
+            rawText = try await transcribeWithRetry(audioFileURL: audioFileURL, model: fallbackModel,
+                                                    language: language, vocabularyTerms: vocabularyTerms, apiKey: apiKey)
+            effectiveModel = fallbackModel
         }
-        return TranscriptionTermCorrectionService.correctOperatorTerms(in: rawText)
+        return TranscriptionDeliveryResult(text: TranscriptionTermCorrectionService.correctOperatorTerms(in: rawText),
+                                           model: effectiveModel.rawValue, language: language.rawValue)
     }
 
     /// Transcribes the audio file with automatic retry for transient errors.
-    private func transcribeWithRetry(audioFileURL: URL, model: TranscriptionModel) async throws -> String {
-        guard let apiKey = settingsService.apiKey, !apiKey.isEmpty else {
-            throw TranscriptionError.noAPIKey
-        }
+    private func transcribeWithRetry(audioFileURL: URL, model: TranscriptionModel,
+                                     language: TranscriptionLanguage, vocabularyTerms: [String], apiKey: String) async throws -> String {
 
         guard FileManager.default.fileExists(atPath: audioFileURL.path) else {
             throw TranscriptionError.audioFileMissing
@@ -52,7 +89,8 @@ class TranscriptionService {
             }
 
             do {
-                return try await transcriptionCheckedForHintEcho(audioFileURL: audioFileURL, apiKey: apiKey, model: model)
+                return try await transcriptionCheckedForHintEcho(audioFileURL: audioFileURL, apiKey: apiKey, model: model,
+                                                                     language: language, vocabularyTerms: vocabularyTerms)
             } catch {
                 lastError = error
 
@@ -68,32 +106,34 @@ class TranscriptionService {
         throw lastError
     }
 
-    /// Test API key validity by making a minimal request.
-    func testAPIKey(_ key: String) async -> Bool {
-        let url = URL(string: "https://api.openai.com/v1/models")!
-        var request = URLRequest(url: url)
+    /// Authentication rejection is distinct from unavailable or inconclusive verification.
+    func testAPIKey(_ key: String) async -> APIKeyTestResult {
+        var request = URLRequest(url: URL(string: "https://api.openai.com/v1/models")!)
         request.setValue("Bearer \(key)", forHTTPHeaderField: "Authorization")
         request.timeoutInterval = 10
-
         do {
-            let (_, response) = try await URLSession.shared.data(for: request)
-            if let httpResponse = response as? HTTPURLResponse {
-                return httpResponse.statusCode == 200
+            let (_, response) = try await session.data(for: request)
+            guard let response = response as? HTTPURLResponse else { return .inconclusive("resposta inesperada") }
+            switch response.statusCode {
+            case 200: return .valid
+            case 401: return .rejected
+            default: return .inconclusive("serviço retornou HTTP \(response.statusCode)")
             }
-        } catch {}
-        return false
+        } catch {
+            return .inconclusive(error.localizedDescription)
+        }
     }
 
     // MARK: - Private
 
     /// Models that take the vocabulary as a prompt can return the hint itself on audio without speech
     /// ("Termos comuns: ...", or the "context:" wrapper of gpt-4o-transcribe); that answer is redone once without the hint.
-    private func transcriptionCheckedForHintEcho(audioFileURL: URL, apiKey: String, model: TranscriptionModel) async throws -> String {
-        let vocabularyTerms = settingsService.vocabularyTermList
-        let text = try await executeTranscription(audioFileURL: audioFileURL, apiKey: apiKey, model: model, vocabularyTerms: vocabularyTerms)
+    private func transcriptionCheckedForHintEcho(audioFileURL: URL, apiKey: String, model: TranscriptionModel,
+                                                  language: TranscriptionLanguage, vocabularyTerms: [String]) async throws -> String {
+        let text = try await executeTranscription(audioFileURL: audioFileURL, apiKey: apiKey, model: model, language: language, vocabularyTerms: vocabularyTerms)
         guard !model.acceptsKeywords, !vocabularyTerms.isEmpty, Self.looksLikeHintEcho(text) else { return text }
         print("⚠️ Transcription echoed the vocabulary hint; redoing without it")
-        return try await executeTranscription(audioFileURL: audioFileURL, apiKey: apiKey, model: model, vocabularyTerms: [])
+        return try await executeTranscription(audioFileURL: audioFileURL, apiKey: apiKey, model: model, language: language, vocabularyTerms: [])
     }
 
     /// Nothing was captured: empty, or only spaces and punctuation ("." or "…" for a silent take).
@@ -115,9 +155,8 @@ class TranscriptionService {
     }
 
     /// Execute a single transcription request (no retry).
-    private func executeTranscription(audioFileURL: URL, apiKey: String, model: TranscriptionModel,
+    private func executeTranscription(audioFileURL: URL, apiKey: String, model: TranscriptionModel, language: TranscriptionLanguage,
                                       vocabularyTerms: [String]) async throws -> String {
-        let language = settingsService.selectedLanguage
 
         let url = URL(string: "https://api.openai.com/v1/audio/transcriptions")!
         var request = URLRequest(url: url)

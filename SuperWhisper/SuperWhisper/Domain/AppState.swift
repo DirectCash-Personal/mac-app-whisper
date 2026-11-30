@@ -33,6 +33,8 @@ class AppStateManager: ObservableObject {
     @Published var currentState: DictationState = .idle
     @Published var waveformAmplitudes: [Float] = []
     @Published var recordingDuration: TimeInterval = 0
+    @Published var completionMessage = "Texto salvo no histórico"
+    @Published var deliveryNeedsCopy = false
     @Published var transcribedText: String = ""
     @Published var errorMessage: String?
     @Published var retryInfo: String?

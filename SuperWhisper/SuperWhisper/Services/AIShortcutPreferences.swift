@@ -63,7 +63,8 @@ final class AIShortcutPreferences: ObservableObject {
     static let shared = AIShortcutPreferences()
 
     @Published var shortcutStatus = ""
-    @Published var isRecordingShortcut = false
+    @Published private(set) var isRecordingShortcut = false
+    @Published private(set) var recordingOwnerID: UUID?
 
     @Published var enabled: Bool {
         didSet { defaults.set(enabled, forKey: "SW_AIShortcutsEnabled") }
@@ -90,6 +91,52 @@ final class AIShortcutPreferences: ObservableObject {
         }
         var knownIDs = Set(actions.map(\.id))
         actions.append(contentsOf: savedActions.filter { knownIDs.insert($0.id).inserted })
+        if enabled {
+            let dictationKeyCode = UInt32(clamping: defaults.object(forKey: "SW_HotkeyKeyCode") as? Int ?? 2)
+            let dictationModifiers = UInt32(clamping: defaults.object(forKey: "SW_HotkeyModifiers") as? Int ?? Int(controlKey))
+            let customEnabled = defaults.object(forKey: "SW_CustomShortcutEnabled") as? Bool ?? true
+            let forceF5 = defaults.object(forKey: "SW_ForceF5DictationKey") as? Bool ?? true
+            let conflicts = conflictingDictationActions(keyCode: dictationKeyCode, modifiers: dictationModifiers,
+                                                       customEnabled: customEnabled, forceF5: forceF5)
+            if !conflicts.isEmpty {
+                shortcutStatus = ShortcutValidationError.dictationConflicts(conflicts.map(\.title)).localizedDescription
+            }
+        }
+    }
+
+    func beginRecording(ownerID: UUID) {
+        if !isRecordingShortcut { isRecordingShortcut = true }
+        recordingOwnerID = ownerID
+    }
+
+    func endRecording(ownerID: UUID) {
+        guard recordingOwnerID == ownerID else { return }
+        recordingOwnerID = nil
+        isRecordingShortcut = false
+    }
+
+    static func actionConflictsWithDictation(action: AIShortcutAction, keyCode: UInt32, modifiers: UInt32,
+                                            customEnabled: Bool, forceF5: Bool) -> Bool {
+        guard action.keyCode != 0 || action.modifiers != 0 else { return false }
+        return (customEnabled && action.keyCode == keyCode && action.modifiers == modifiers) ||
+            (forceF5 && action.keyCode == 96 && action.modifiers == 0)
+    }
+
+    func conflictingDictationActions(keyCode: UInt32, modifiers: UInt32, customEnabled: Bool, forceF5: Bool) -> [AIShortcutAction] {
+        actions.filter {
+            Self.actionConflictsWithDictation(action: $0, keyCode: keyCode, modifiers: modifiers,
+                                             customEnabled: customEnabled, forceF5: forceF5)
+        }
+    }
+
+    func setEnabled(_ enabled: Bool, dictationKeyCode: UInt32, dictationModifiers: UInt32,
+                    customEnabled: Bool, forceF5: Bool) throws {
+        if enabled {
+            let conflicts = conflictingDictationActions(keyCode: dictationKeyCode, modifiers: dictationModifiers,
+                                                       customEnabled: customEnabled, forceF5: forceF5)
+            guard conflicts.isEmpty else { throw ShortcutValidationError.dictationConflicts(conflicts.map(\.title)) }
+        }
+        self.enabled = enabled
     }
 
     func action(for shortcutID: String) -> AIShortcutAction? {
@@ -136,11 +183,14 @@ final class AIShortcutPreferences: ObservableObject {
     enum ShortcutValidationError: LocalizedError {
         case invalidCombination
         case alreadyUsed(String)
+        case dictationConflicts([String])
 
         var errorDescription: String? {
             switch self {
             case .invalidCombination: return "Use uma combinação com Command, Control ou Option."
             case .alreadyUsed(let title): return "Combinação já usada por \(title)."
+            case .dictationConflicts(let titles):
+                return "Altere a combinação de \(titles.joined(separator: ", ")). O ditado já usa esse atalho."
             }
         }
     }

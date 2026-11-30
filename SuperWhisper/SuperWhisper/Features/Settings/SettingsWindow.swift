@@ -1,5 +1,9 @@
 import SwiftUI
 
+final class SettingsNavigation: ObservableObject {
+    @Published var selectedTab: SettingsWindow.SettingsTab = .general
+}
+
 /// Main settings window with sidebar navigation — matches Stitch "General Settings" screen.
 struct SettingsWindow: View {
     @EnvironmentObject var settingsService: SettingsService
@@ -25,8 +29,7 @@ struct SettingsWindow: View {
         }
     }
 
-    var initialTab: SettingsTab = .general
-    @State private var selectedTab: SettingsTab = .general
+    @ObservedObject var navigation: SettingsNavigation
 
     var body: some View {
         HSplitView {
@@ -36,9 +39,9 @@ struct SettingsWindow: View {
                     SidebarItem(
                         title: tab.rawValue,
                         icon: tab.icon,
-                        isSelected: selectedTab == tab
+                        isSelected: navigation.selectedTab == tab
                     ) {
-                        selectedTab = tab
+                        navigation.selectedTab = tab
                     }
                 }
                 Spacer()
@@ -49,7 +52,7 @@ struct SettingsWindow: View {
 
             // Content
             Group {
-                switch selectedTab {
+                switch navigation.selectedTab {
                 case .general:
                     GeneralSettingsView()
                 case .history:
@@ -68,9 +71,6 @@ struct SettingsWindow: View {
         .frame(minWidth: 650, maxWidth: 700, minHeight: 550, maxHeight: 700)
         .preferredColorScheme(.dark)
         .environmentObject(settingsService)
-        .onAppear {
-            selectedTab = initialTab
-        }
     }
 }
 

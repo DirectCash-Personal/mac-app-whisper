@@ -20,6 +20,8 @@ final class AIShortcutController: NSObject, NSWindowDelegate {
     private let settings: SettingsService
     private var enabledSubscription: AnyCancellable?
     private var actionsSubscription: AnyCancellable?
+    private var settingsSubscription: AnyCancellable?
+    private var defaultsSubscription: AnyCancellable?
     private var keyboardTap: CFMachPort?
     private var keyboardTapSource: CFRunLoopSource?
     private var keyRouter = AIShortcutKeyRouter()
@@ -30,15 +32,28 @@ final class AIShortcutController: NSObject, NSWindowDelegate {
     private var replacementTask: Task<Void, Never>?
     private var sourceApplication: NSRunningApplication?
     private var resultPanel: AIShortcutResultPanel?
-    private let chatState = AIShortcutChatState()
+    private let chatState: AIShortcutChatState
+    private let runtime: AIShortcutRuntime
     private var conversation: AIShortcutChatConversation?
-    private var capturedSelection: AISelectedText?
+    private var capturedSelection: (any AIShortcutTextDestination)?
     private var generatedText: String?
 
-    init(settings: SettingsService, preferences: AIShortcutPreferences = .shared) {
+    init(settings: SettingsService, preferences: AIShortcutPreferences = .shared,
+         chatState: AIShortcutChatState? = nil, runtime: AIShortcutRuntime? = nil) {
         self.settings = settings
         self.preferences = preferences
+        self.chatState = chatState ?? AIShortcutChatState()
+        self.runtime = runtime ?? AIShortcutRuntime.live(settings: settings, preferences: preferences)
         super.init()
+        configureChatActions()
+        guard self.runtime.registersShortcuts else { return }
+        settingsSubscription = settings.objectWillChange.sink { [weak self] in
+            Task { @MainActor in self?.updateBindingStatus(self?.preferences.actions ?? []) }
+        }
+        defaultsSubscription = NotificationCenter.default.publisher(for: UserDefaults.didChangeNotification)
+            .receive(on: RunLoop.main).sink { [weak self] _ in
+                self?.updateBindingStatus(self?.preferences.actions ?? [])
+            }
         raycastLaunchObserver = NSWorkspace.shared.notificationCenter.addObserver(
             forName: NSWorkspace.didLaunchApplicationNotification, object: nil, queue: .main
         ) { [weak self] notification in
@@ -70,6 +85,8 @@ final class AIShortcutController: NSObject, NSWindowDelegate {
         invalidateConversation()
         enabledSubscription?.cancel()
         actionsSubscription?.cancel()
+        settingsSubscription?.cancel()
+        defaultsSubscription?.cancel()
         unregister()
         resultPanel?.close()
     }
@@ -127,7 +144,20 @@ final class AIShortcutController: NSObject, NSWindowDelegate {
 
     private func updateBindingStatus(_ actions: [AIShortcutAction]) {
         guard keyboardTap != nil else { return }
-        preferences.shortcutStatus = AIShortcutKeyRouter.configurationError(for: actions) ?? ""
+        let conflicts = actions.filter { actionConflictsWithDictation($0) }
+        if !conflicts.isEmpty {
+            let titles = conflicts.map(\.title).joined(separator: ", ")
+            preferences.shortcutStatus = "\(titles) usa a tecla do ditado. Grave outra combinação para essa ação."
+        } else {
+            preferences.shortcutStatus = AIShortcutKeyRouter.configurationError(for: actions) ?? ""
+        }
+    }
+
+    private func actionConflictsWithDictation(_ action: AIShortcutAction) -> Bool {
+        AIShortcutPreferences.actionConflictsWithDictation(
+            action: action, keyCode: settings.hotkeyKeyCode, modifiers: settings.hotkeyModifiers,
+            customEnabled: settings.customShortcutEnabled, forceF5: settings.forceF5DictationKey
+        )
     }
 
     fileprivate func handleKeyboardEvent(type: CGEventType, event: CGEvent) -> Unmanaged<CGEvent>? {
@@ -143,7 +173,7 @@ final class AIShortcutController: NSObject, NSWindowDelegate {
             isKeyDown: type == .keyDown, isKeyUp: type == .keyUp,
             isRepeat: event.getIntegerValueField(.keyboardEventAutorepeat) != 0,
             hasAdditionalModifiers: normalizedModifiers == nil,
-            bindings: preferences.actions, enabled: preferences.enabled,
+            bindings: preferences.actions.filter { !actionConflictsWithDictation($0) }, enabled: preferences.enabled,
             isRecording: preferences.isRecordingShortcut
         )
         if type == .keyUp, !keyRouter.hasPressedKeys {
@@ -163,41 +193,44 @@ final class AIShortcutController: NSObject, NSWindowDelegate {
         }
     }
 
-    fileprivate func runShortcut(actionID: String) {
+    func runShortcut(actionID: String) {
         guard preferences.enabled, !preferences.isRecordingShortcut, !stopped else { return }
-        invalidateConversation()
-        guard let action = preferences.action(for: actionID) else { return }
-        let initialMetadata = AIShortcutReplyMetadata(modelID: nil, effort: nil,
-                                                     requestedModel: action.model, requestedEffort: action.effort)
-        chatState.modelSummary = initialMetadata.modelSummary
-        chatState.effortSummary = initialMetadata.effortSummary
-        sourceApplication = NSWorkspace.shared.frontmostApplication
-        guard !action.prompt.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
-            showMessage("Configure o prompt de \(action.title) em Ajustes > Atalhos de IA.")
+        guard let action = preferences.action(for: actionID) else {
+            showOpeningError("O atalho está indisponível. Confira os Ajustes.", offersSettings: true)
             return
         }
-        guard let apiKey = preferences.apiKey(for: action, settings: settings), !apiKey.isEmpty else {
-            showMessage("Configure a chave de API em Ajustes > Atalhos de IA.")
+        guard !actionConflictsWithDictation(action) else {
+            showOpeningError("\(action.title) usa a tecla do ditado. Grave outra combinação.", offersSettings: true)
+            return
+        }
+        guard !action.prompt.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
+            showOpeningError("Configure o prompt de \(action.title) em Ajustes > Atalhos de IA.", offersSettings: true)
+            return
+        }
+        guard let apiKey = runtime.credentialForAction(action), !apiKey.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
+            showOpeningError("Configure a chave de API em Ajustes > Atalhos de IA.", offersSettings: true)
             return
         }
         do {
-            let selection = AIShortcutPrompt.requiresSelection(template: action.prompt)
-                ? try AISelectedText.capture() : nil
-            var explicitClipboard = ""
-            let prompt = try AIShortcutPrompt.prepare(template: action.prompt, selection: selection?.text) {
-                explicitClipboard = NSPasteboard.general.string(forType: .string) ?? ""
-                return explicitClipboard
-            }
-            capturedSelection = selection
-            conversation = AIShortcutChatConversation(action: action, apiKey: apiKey,
-                                                       transcript: AIShortcutChatTranscript(initialPrompt: prompt))
-            chatState.turns = [AIShortcutChatTurn(role: "user", text: selection?.text ?? explicitClipboard)]
-            chatState.canReplace = false
+            let preparedInput = try runtime.prepareInput(action)
+            // Commit a new session only after every prerequisite succeeds.
+            let nextSourceApplication = runtime.sourceApplication()
+            invalidateConversation()
+            sourceApplication = nextSourceApplication
+            capturedSelection = preparedInput.selection
+            conversation = AIShortcutChatConversation(action: action,
+                                                       transcript: AIShortcutChatTranscript(initialPrompt: preparedInput.prompt))
+            chatState.hasSession = true
+            let metadata = AIShortcutReplyMetadata(modelID: nil, effort: nil,
+                                                   requestedModel: action.model, requestedEffort: action.effort)
+            chatState.modelSummary = metadata.modelSummary
+            chatState.effortSummary = metadata.effortSummary
+            chatState.turns = [AIShortcutChatTurn(role: "user", text: preparedInput.visibleText)]
             updateRegenerationModels(model: action.model, anthropic: action.anthropic)
             showPanel(title: action.title, focusResult: action.outputMode == "preview")
             sendPendingQuestion()
         } catch {
-            showMessage(error.localizedDescription)
+            showOpeningError(error.localizedDescription, offersSettings: false)
         }
     }
 
@@ -207,6 +240,7 @@ final class AIShortcutController: NSObject, NSWindowDelegate {
         executionTask = nil
         replacementTask = nil
         conversation = nil
+        chatState.hasSession = false
         chatState.canRegenerate = false
         chatState.selectableModels = []
         capturedSelection = nil
@@ -217,6 +251,8 @@ final class AIShortcutController: NSObject, NSWindowDelegate {
         chatState.draft = ""
         chatState.isSending = false
         chatState.error = nil
+        chatState.requestError = nil
+        chatState.showsSettingsAction = false
         chatState.canRetry = false
         chatState.canReplace = false
     }
@@ -235,7 +271,7 @@ final class AIShortcutController: NSObject, NSWindowDelegate {
     private func sendPendingQuestion() {
         guard let currentConversation = conversation, currentConversation.transcript.awaitingReply else { return }
         executeReply(AIShortcutReplyRequest(sessionID: currentConversation.transcript.id,
-                                           action: currentConversation.action, apiKey: currentConversation.apiKey,
+                                           action: currentConversation.action,
                                            messages: currentConversation.transcript.messages, regenerating: false))
     }
 
@@ -244,13 +280,8 @@ final class AIShortcutController: NSObject, NSWindowDelegate {
               let messages = currentConversation.transcript.messagesForRegeneration else { return }
         let action = AIShortcutRegenerationConfiguration.action(replacing: currentConversation.action,
                                                                 model: choice.model, anthropic: choice.anthropic)
-        guard let apiKey = preferences.apiKey(for: action, settings: settings), !apiKey.isEmpty else {
-            chatState.error = "Configure a chave de API do modelo escolhido em Ajustes > Atalhos de IA."
-            chatState.canRetry = false
-            return
-        }
         let request = AIShortcutReplyRequest(sessionID: currentConversation.transcript.id,
-                                            action: action, apiKey: apiKey, messages: messages, regenerating: true)
+                                            action: action, messages: messages, regenerating: true)
         executeReply(request)
     }
 
@@ -272,6 +303,9 @@ final class AIShortcutController: NSObject, NSWindowDelegate {
     }
 
     private func updateRegenerationAvailability() {
+        chatState.hasSession = conversation != nil
+        chatState.canRetry = !chatState.isSending && chatState.requestError != nil
+            && conversation?.transcript.awaitingReply == true
         chatState.canRegenerate = !chatState.isSending && replacementTask == nil
             && conversation?.transcript.canRegenerate == true
     }
@@ -279,10 +313,18 @@ final class AIShortcutController: NSObject, NSWindowDelegate {
     private func executeReply(_ request: AIShortcutReplyRequest) {
         guard executionTask == nil, replacementTask == nil, !stopped,
               conversation?.transcript.id == request.sessionID else { return }
+        guard let apiKey = runtime.credentialForAction(request.action),
+              !apiKey.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
+            recordRequestFailure("Configure a chave de API em Ajustes > Atalhos de IA.",
+                                 request: request, offersSettings: true)
+            return
+        }
         let firstTurn = !request.regenerating && request.messages.count == 1
         chatState.isSending = true
         chatState.canRegenerate = false
         chatState.error = nil
+        chatState.requestError = nil
+        chatState.showsSettingsAction = false
         chatState.canRetry = false
         executionTask = Task { [weak self] in
             guard let self else { return }
@@ -295,9 +337,7 @@ final class AIShortcutController: NSObject, NSWindowDelegate {
             }
             do {
                 let action = request.action
-                let reply = try await AIActionClient.reply(messages: request.messages,
-                                                           model: action.model, effort: action.effort,
-                                                           apiKey: request.apiKey, anthropic: action.anthropic)
+                let reply = try await self.runtime.reply(request, apiKey)
                 try Task.checkCancellation()
                 guard self.conversation?.transcript.id == request.sessionID else { return }
                 if request.regenerating {
@@ -306,7 +346,6 @@ final class AIShortcutController: NSObject, NSWindowDelegate {
                           self.conversation?.transcript.replaceLastAnswer(reply.text) == true else { return }
                     self.chatState.turns[lastTurn].text = reply.text
                     self.conversation?.action = request.action
-                    self.conversation?.apiKey = request.apiKey
                 } else {
                     self.conversation?.transcript.appendAnswer(reply.text)
                     self.chatState.turns.append(AIShortcutChatTurn(role: "assistant", text: reply.text))
@@ -328,21 +367,36 @@ final class AIShortcutController: NSObject, NSWindowDelegate {
             } catch {
                 guard !Task.isCancelled, self.conversation?.transcript.id == request.sessionID else { return }
                 // Regeneration keeps the previous answer until a new reply succeeds.
-                self.chatState.error = error.localizedDescription
-                self.chatState.canRetry = !request.regenerating
-                self.showPanel(title: request.action.title)
+                var offersSettings = false
+                if case AIActionError.providerFailure(let status, _) = error {
+                    offersSettings = status == 401 || status == 403
+                }
+                self.recordRequestFailure(error.localizedDescription, request: request, offersSettings: offersSettings)
             }
         }
     }
 
-    private func showMessage(_ message: String) {
-        generatedText = nil
+    private func recordRequestFailure(_ message: String, request: AIShortcutReplyRequest, offersSettings: Bool) {
+        if request.regenerating {
+            chatState.error = message
+        } else {
+            chatState.requestError = message
+        }
+        chatState.showsSettingsAction = offersSettings
+        updateRegenerationAvailability()
+        showPanel(title: request.action.title)
+    }
+
+    private func showOpeningError(_ message: String, offersSettings: Bool) {
+        if conversation == nil { sourceApplication = runtime.sourceApplication() }
         chatState.error = message
-        chatState.canRetry = false
-        showPanel(title: "Atalhos de IA")
+        chatState.showsSettingsAction = offersSettings
+        updateRegenerationAvailability()
+        showPanel(title: conversation?.action.title ?? "Atalhos de IA")
     }
 
     private func showPanel(title: String, focusResult: Bool = true) {
+        guard runtime.presentsWindows else { return }
         if resultPanel == nil { makePanel() }
         resultPanel?.title = title
         guard let panel = resultPanel else { return }
@@ -358,6 +412,16 @@ final class AIShortcutController: NSObject, NSWindowDelegate {
             NSApp.activate(ignoringOtherApps: true)
             panel.makeKeyAndOrderFront(nil)
         }
+    }
+
+    private func configureChatActions() {
+        chatState.onSend = { [weak self] in self?.submitFollowUp() }
+        chatState.onRetry = { [weak self] in self?.sendPendingQuestion() }
+        chatState.onRegenerate = { [weak self] choice in self?.regenerateLastAnswer(using: choice) }
+        chatState.onCopy = { [weak self] in self?.copyResult(nil) }
+        chatState.onReplace = { [weak self] in self?.replaceResultClicked() }
+        chatState.onClose = { [weak self] in self?.closePanel() }
+        chatState.onOpenSettings = { AppDelegate.shared?.openAIShortcutSettings() }
     }
 
     private func makePanel() {
@@ -376,12 +440,6 @@ final class AIShortcutController: NSObject, NSWindowDelegate {
         panel.hidesOnDeactivate = false
         panel.minSize = NSSize(width: 460, height: 350)
         panel.appearance = NSAppearance(named: .darkAqua)
-        chatState.onSend = { [weak self] in self?.submitFollowUp() }
-        chatState.onRetry = { [weak self] in self?.sendPendingQuestion() }
-        chatState.onRegenerate = { [weak self] choice in self?.regenerateLastAnswer(using: choice) }
-        chatState.onCopy = { [weak self] in self?.copyResult(nil) }
-        chatState.onReplace = { [weak self] in self?.replaceResultClicked() }
-        chatState.onClose = { [weak self] in self?.closePanel() }
         panel.contentView = NSHostingView(rootView: AIShortcutChatView(state: chatState))
         resultPanel = panel
     }
@@ -447,9 +505,50 @@ final class AIShortcutController: NSObject, NSWindowDelegate {
         } catch {
             guard !Task.isCancelled, conversation?.transcript.id == sessionID else { return }
             chatState.error = error.localizedDescription
-            chatState.canRetry = false
+            updateRegenerationAvailability()
             resultPanel?.makeKeyAndOrderFront(nil)
         }
+    }
+}
+
+@MainActor
+protocol AIShortcutTextDestination {
+    var text: String { get }
+    var canReplace: Bool { get }
+    func restoreFocus() async throws
+    func replace(with replacement: String) async throws
+}
+
+@MainActor
+struct AIShortcutPreparedInput {
+    let prompt: String
+    let visibleText: String
+    var selection: (any AIShortcutTextDestination)? = nil
+}
+
+@MainActor
+struct AIShortcutRuntime {
+    var credentialForAction: (AIShortcutAction) -> String?
+    var prepareInput: (AIShortcutAction) throws -> AIShortcutPreparedInput
+    var reply: (AIShortcutReplyRequest, String) async throws -> AIActionReply
+    var sourceApplication: () -> NSRunningApplication? = { NSWorkspace.shared.frontmostApplication }
+    var presentsWindows = true
+    var registersShortcuts = true
+
+    static func live(settings: SettingsService, preferences: AIShortcutPreferences) -> AIShortcutRuntime {
+        AIShortcutRuntime(credentialForAction: { preferences.apiKey(for: $0, settings: settings) }, prepareInput: { action in
+            let selection = AIShortcutPrompt.requiresSelection(template: action.prompt) ? try AISelectedText.capture() : nil
+            var explicitClipboard = ""
+            let prompt = try AIShortcutPrompt.prepare(template: action.prompt, selection: selection?.text) {
+                explicitClipboard = NSPasteboard.general.string(forType: .string) ?? ""
+                return explicitClipboard
+            }
+            return AIShortcutPreparedInput(prompt: prompt, visibleText: selection?.text ?? explicitClipboard, selection: selection)
+        }, reply: { request, apiKey in
+            try await AIActionClient.reply(messages: request.messages, model: request.action.model,
+                                           effort: request.action.effort, apiKey: apiKey,
+                                           anthropic: request.action.anthropic)
+        })
     }
 }
 
@@ -471,10 +570,9 @@ struct AIShortcutReplyMetadata {
     }
 }
 
-private struct AIShortcutReplyRequest {
+struct AIShortcutReplyRequest {
     let sessionID: UUID
     let action: AIShortcutAction
-    let apiKey: String
     let messages: [AIChatMessage]
     let regenerating: Bool
 }
@@ -493,7 +591,6 @@ enum AIShortcutRegenerationConfiguration {
 
 private struct AIShortcutChatConversation {
     var action: AIShortcutAction
-    var apiKey: String
     var transcript: AIShortcutChatTranscript
 }
 
@@ -633,7 +730,7 @@ enum AISelectionError: LocalizedError {
 }
 
 @MainActor
-private struct AISelectedText {
+struct AISelectedText: AIShortcutTextDestination {
     let text: String
     let application: NSRunningApplication
     let element: AXUIElement?

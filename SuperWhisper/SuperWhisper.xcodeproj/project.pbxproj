@@ -12,12 +12,14 @@
 		09D3675FBCDC7486C65BF0F1 /* AIShortcutReplyMetadataTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = DD6BB23FEC7505DADAEC87F4 /* AIShortcutReplyMetadataTests.swift */; };
 		09EFE484C61FB6FA227EA2CB /* AIShortcutSettingsView.swift in Sources */ = {isa = PBXBuildFile; fileRef = 7887CAFDDB3DA9C22E2BDC85 /* AIShortcutSettingsView.swift */; };
 		1B6919AC5FAB250F5BD0AE94 /* PermissionsView.swift in Sources */ = {isa = PBXBuildFile; fileRef = EBC4EC8A161F18359D2B035D /* PermissionsView.swift */; };
+		1DF859E459B4F88CECD24DDE /* AIShortcutRecoveryTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = 0E664351D65243C82C7F0D2F /* AIShortcutRecoveryTests.swift */; };
 		1FD4D4747270CDFC5CF7021F /* UpdateService.swift in Sources */ = {isa = PBXBuildFile; fileRef = 8C7CAFC9B80F6B4FA0872C9E /* UpdateService.swift */; };
 		2640B540923171742F1D74E8 /* AudioCompressionService.swift in Sources */ = {isa = PBXBuildFile; fileRef = C676303FC9ABFB49AD5FED30 /* AudioCompressionService.swift */; };
 		31DA57FFE821ADBECF79A02D /* AudioPersistenceService.swift in Sources */ = {isa = PBXBuildFile; fileRef = 12F2D403890F8B3EAB7D8A15 /* AudioPersistenceService.swift */; };
 		321991D7EE5D89AB688245D8 /* ShortcutRecorderView.swift in Sources */ = {isa = PBXBuildFile; fileRef = DDF776E3F07E079D3037926D /* ShortcutRecorderView.swift */; };
 		3545FA857029F4E519881F1D /* AppDelegate.swift in Sources */ = {isa = PBXBuildFile; fileRef = 3AA2074FA87F4AA86E6FBC26 /* AppDelegate.swift */; };
 		37AA43C7A4ABBFD854E712A3 /* GlassCard.swift in Sources */ = {isa = PBXBuildFile; fileRef = 3E5CE84CBBF34309F3116CE1 /* GlassCard.swift */; };
+		4295A417258E7B3BC18C4E30 /* DictationCompletionService.swift in Sources */ = {isa = PBXBuildFile; fileRef = F6E8887F57254E78A88E0E46 /* DictationCompletionService.swift */; };
 		42DBC4E16EDC04BB0BE751A1 /* TranscriptionTermCorrectionTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = 55A30791E9C7D680B93F9361 /* TranscriptionTermCorrectionTests.swift */; };
 		445807E8D08EA0287785BB71 /* TranscriptionTermCorrectionService.swift in Sources */ = {isa = PBXBuildFile; fileRef = 5B96E90C8F11997F10053788 /* TranscriptionTermCorrectionService.swift */; };
 		49C3D8AE98AC2B339F47A94F /* ToggleRow.swift in Sources */ = {isa = PBXBuildFile; fileRef = 5E5CB35FCB4EDA4C65ED60BD /* ToggleRow.swift */; };
@@ -49,7 +51,9 @@
 		9E885A2AA3573384659F6B2E /* MainWindowView.swift in Sources */ = {isa = PBXBuildFile; fileRef = 047DA9E2B598E31ADEC6EC58 /* MainWindowView.swift */; };
 		A95DCDB85CCC4008D273A24C /* AIShortcutMarkdownTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = 4788F735FA40C29284487DDA /* AIShortcutMarkdownTests.swift */; };
 		A9C654B7ED2182AEE49B0FF7 /* OverlayContentView.swift in Sources */ = {isa = PBXBuildFile; fileRef = 0767268471B082F4AD17E85E /* OverlayContentView.swift */; };
+		B63F4146A91D2554DBCD1EC3 /* TranscriptionRecoveryTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = 482834AAF14E741449E8594D /* TranscriptionRecoveryTests.swift */; };
 		BC4004D661153206F88359C3 /* AboutView.swift in Sources */ = {isa = PBXBuildFile; fileRef = 6B3EAB34F072CF64DAE8938F /* AboutView.swift */; };
+		BE899D020B084910636A9E97 /* DictationDeliveryTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = 5EDDFFCB9C3E53D0398997DF /* DictationDeliveryTests.swift */; };
 		C168F905481E347AC3DE6CD8 /* OverlayPanel.swift in Sources */ = {isa = PBXBuildFile; fileRef = 572D1527E54BD5DB524826AD /* OverlayPanel.swift */; };
 		C836529F214BB453DB2B9F32 /* AIActionClient.swift in Sources */ = {isa = PBXBuildFile; fileRef = 28D901A6259985AFA0F14ABB /* AIActionClient.swift */; };
 		C8C5C89A93A6DC85F568DB25 /* PrimaryButton.swift in Sources */ = {isa = PBXBuildFile; fileRef = A2DEB7AB12FDE09C8C29A6D0 /* PrimaryButton.swift */; };
@@ -79,6 +83,7 @@
 		047DA9E2B598E31ADEC6EC58 /* MainWindowView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = MainWindowView.swift; sourceTree = "<group>"; };
 		0767268471B082F4AD17E85E /* OverlayContentView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = OverlayContentView.swift; sourceTree = "<group>"; };
 		0A64F1C3D27D74911663C9D3 /* TranscriptionService.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = TranscriptionService.swift; sourceTree = "<group>"; };
+		0E664351D65243C82C7F0D2F /* AIShortcutRecoveryTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = AIShortcutRecoveryTests.swift; sourceTree = "<group>"; };
 		0F99DBB022F9949C21606F26 /* SuperWhisperApp.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = SuperWhisperApp.swift; sourceTree = "<group>"; };
 		12F2D403890F8B3EAB7D8A15 /* AudioPersistenceService.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = AudioPersistenceService.swift; sourceTree = "<group>"; };
 		22A38B35C9D8DBF1A51377F0 /* AIShortcutPreferencesTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = AIShortcutPreferencesTests.swift; sourceTree = "<group>"; };
@@ -90,6 +95,7 @@
 		3E5CE84CBBF34309F3116CE1 /* GlassCard.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = GlassCard.swift; sourceTree = "<group>"; };
 		42E6A057A08080E2ACE3FE79 /* Models.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = Models.swift; sourceTree = "<group>"; };
 		4788F735FA40C29284487DDA /* AIShortcutMarkdownTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = AIShortcutMarkdownTests.swift; sourceTree = "<group>"; };
+		482834AAF14E741449E8594D /* TranscriptionRecoveryTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = TranscriptionRecoveryTests.swift; sourceTree = "<group>"; };
 		4ECBEE61BD345623663AE9A8 /* WaveformView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = WaveformView.swift; sourceTree = "<group>"; };
 		54EF798381983CC437AAAB7D /* SettingsService.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = SettingsService.swift; sourceTree = "<group>"; };
 		55A30791E9C7D680B93F9361 /* TranscriptionTermCorrectionTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = TranscriptionTermCorrectionTests.swift; sourceTree = "<group>"; };
@@ -97,6 +103,7 @@
 		5A98D48054A93A01D12A5A7B /* AIShortcutPasteboardTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = AIShortcutPasteboardTests.swift; sourceTree = "<group>"; };
 		5B96E90C8F11997F10053788 /* TranscriptionTermCorrectionService.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = TranscriptionTermCorrectionService.swift; sourceTree = "<group>"; };
 		5E5CB35FCB4EDA4C65ED60BD /* ToggleRow.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ToggleRow.swift; sourceTree = "<group>"; };
+		5EDDFFCB9C3E53D0398997DF /* DictationDeliveryTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = DictationDeliveryTests.swift; sourceTree = "<group>"; };
 		63BB580F9FB81FC123C8AB04 /* Assets.xcassets */ = {isa = PBXFileReference; lastKnownFileType = folder.assetcatalog; path = Assets.xcassets; sourceTree = "<group>"; };
 		6A4035DFF59C935B6E11CE07 /* ShortcutSettingsView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ShortcutSettingsView.swift; sourceTree = "<group>"; };
 		6B3EAB34F072CF64DAE8938F /* AboutView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = AboutView.swift; sourceTree = "<group>"; };
@@ -130,6 +137,7 @@
 		EB58E7B05D196BAA0B05F5D2 /* AIActionClientTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = AIActionClientTests.swift; sourceTree = "<group>"; };
 		EBC4EC8A161F18359D2B035D /* PermissionsView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = PermissionsView.swift; sourceTree = "<group>"; };
 		EE67F2CD95347CD87BF75D11 /* PermissionsService.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = PermissionsService.swift; sourceTree = "<group>"; };
+		F6E8887F57254E78A88E0E46 /* DictationCompletionService.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = DictationCompletionService.swift; sourceTree = "<group>"; };
 		F90713365ACB9D92B925BF52 /* TranscriptionServiceTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = TranscriptionServiceTests.swift; sourceTree = "<group>"; };
 		FB105C042963B038E50C9A4E /* AudioCaptureService.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = AudioCaptureService.swift; sourceTree = "<group>"; };
 		FBDDE3F8122451F181DFDAB7 /* PasteService.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = PasteService.swift; sourceTree = "<group>"; };
@@ -157,9 +165,12 @@
 				5A98D48054A93A01D12A5A7B /* AIShortcutPasteboardTests.swift */,
 				22A38B35C9D8DBF1A51377F0 /* AIShortcutPreferencesTests.swift */,
 				7B1AF299A211A6F89C4F60A2 /* AIShortcutPromptTests.swift */,
+				0E664351D65243C82C7F0D2F /* AIShortcutRecoveryTests.swift */,
 				DD6BB23FEC7505DADAEC87F4 /* AIShortcutReplyMetadataTests.swift */,
 				3124CAA89A5698EA0AF6F286 /* AppStateTests.swift */,
+				5EDDFFCB9C3E53D0398997DF /* DictationDeliveryTests.swift */,
 				E3C8D875BFBBF6DDF20C1628 /* SettingsServiceTests.swift */,
+				482834AAF14E741449E8594D /* TranscriptionRecoveryTests.swift */,
 				F90713365ACB9D92B925BF52 /* TranscriptionServiceTests.swift */,
 				55A30791E9C7D680B93F9361 /* TranscriptionTermCorrectionTests.swift */,
 			);
@@ -176,6 +187,7 @@
 				FB105C042963B038E50C9A4E /* AudioCaptureService.swift */,
 				C676303FC9ABFB49AD5FED30 /* AudioCompressionService.swift */,
 				12F2D403890F8B3EAB7D8A15 /* AudioPersistenceService.swift */,
+				F6E8887F57254E78A88E0E46 /* DictationCompletionService.swift */,
 				B7AB2B73034041AE6E0985B5 /* HotkeyService.swift */,
 				D926FCCFE1D539B0069A64B3 /* MicrophoneGuardService.swift */,
 				FBDDE3F8122451F181DFDAB7 /* PasteService.swift */,
@@ -434,6 +446,7 @@
 				2640B540923171742F1D74E8 /* AudioCompressionService.swift in Sources */,
 				31DA57FFE821ADBECF79A02D /* AudioPersistenceService.swift in Sources */,
 				DBA1917AD102F5112B45AB4A /* DesignTokens.swift in Sources */,
+				4295A417258E7B3BC18C4E30 /* DictationCompletionService.swift in Sources */,
 				9A68C3C28AFFA4BC9E9810A1 /* DropdownField.swift in Sources */,
 				DEEAA58C944D936EF6CB63ED /* GeneralSettingsView.swift in Sources */,
 				37AA43C7A4ABBFD854E712A3 /* GlassCard.swift in Sources */,
@@ -475,9 +488,12 @@
 				5501A4FD22E1784E78C0BCEF /* AIShortcutPasteboardTests.swift in Sources */,
 				FED3AD041CD13D18AFDADDFD /* AIShortcutPreferencesTests.swift in Sources */,
 				936463B8046A6515CDF2D439 /* AIShortcutPromptTests.swift in Sources */,
+				1DF859E459B4F88CECD24DDE /* AIShortcutRecoveryTests.swift in Sources */,
 				09D3675FBCDC7486C65BF0F1 /* AIShortcutReplyMetadataTests.swift in Sources */,
 				63E0C643ED5F3A4E223A7E1E /* AppStateTests.swift in Sources */,
+				BE899D020B084910636A9E97 /* DictationDeliveryTests.swift in Sources */,
 				5EE936085B96BB83E42A2112 /* SettingsServiceTests.swift in Sources */,
+				B63F4146A91D2554DBCD1EC3 /* TranscriptionRecoveryTests.swift in Sources */,
 				8C30495E7DF8151F397C8602 /* TranscriptionServiceTests.swift in Sources */,
 				42DBC4E16EDC04BB0BE751A1 /* TranscriptionTermCorrectionTests.swift in Sources */,
 			);
@@ -531,7 +547,7 @@
 				CODE_SIGN_IDENTITY = "SuperWhisper Developer";
 				CODE_SIGN_STYLE = Manual;
 				COPY_PHASE_STRIP = NO;
-				CURRENT_PROJECT_VERSION = 202611301710;
+				CURRENT_PROJECT_VERSION = 202611301748;
 				DEBUG_INFORMATION_FORMAT = dwarf;
 				ENABLE_HARDENED_RUNTIME = NO;
 				ENABLE_STRICT_OBJC_MSGSEND = YES;
@@ -552,7 +568,7 @@
 				GCC_WARN_UNUSED_VARIABLE = YES;
 				INFOPLIST_FILE = SuperWhisper/Info.plist;
 				MACOSX_DEPLOYMENT_TARGET = 14.0;
-				MARKETING_VERSION = 1.4.0;
+				MARKETING_VERSION = 1.5.0;
 				MTL_ENABLE_DEBUG_INFO = INCLUDE_SOURCE;
 				MTL_FAST_MATH = YES;
 				ONLY_ACTIVE_ARCH = YES;
@@ -658,7 +674,7 @@
 				CODE_SIGN_IDENTITY = "SuperWhisper Developer";
 				CODE_SIGN_STYLE = Manual;
 				COPY_PHASE_STRIP = NO;
-				CURRENT_PROJECT_VERSION = 202611301710;
+				CURRENT_PROJECT_VERSION = 202611301748;
 				DEBUG_INFORMATION_FORMAT = "dwarf-with-dsym";
 				ENABLE_HARDENED_RUNTIME = NO;
 				ENABLE_NS_ASSERTIONS = NO;
@@ -673,7 +689,7 @@
 				GCC_WARN_UNUSED_VARIABLE = YES;
 				INFOPLIST_FILE = SuperWhisper/Info.plist;
 				MACOSX_DEPLOYMENT_TARGET = 14.0;
-				MARKETING_VERSION = 1.4.0;
+				MARKETING_VERSION = 1.5.0;
 				MTL_ENABLE_DEBUG_INFO = NO;
 				MTL_FAST_MATH = YES;
 				PRODUCT_BUNDLE_IDENTIFIER = com.superwhisper.app;

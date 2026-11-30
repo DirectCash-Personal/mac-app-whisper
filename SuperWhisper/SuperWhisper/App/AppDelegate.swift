@@ -3,10 +3,11 @@ import SwiftUI
 import Carbon.HIToolbox
 import AVFoundation
 import Sparkle
+import UserNotifications
 
 /// AppDelegate handles global hotkey registration, the floating overlay panel,
 /// and the menu bar status item. The app runs as a menu bar app (no dock icon).
-class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMenuDelegate {
+class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMenuDelegate, UNUserNotificationCenterDelegate {
     /// Shared instance for access from SwiftUI views (NSApp.delegate is wrapped by SwiftUI adapter)
     static private(set) var shared: AppDelegate?
 
@@ -17,6 +18,7 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMenuDele
     private var settingsService: SettingsService?
     private var audioService: AudioCaptureService?
     private var transcriptionService: TranscriptionService?
+    private var dictationDestination: PasteService.Destination?
     private var pasteService: PasteService?
     private var historyService: TranscriptionHistoryService?
     private var audioPersistence: AudioPersistenceService?
@@ -28,15 +30,18 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMenuDele
     private var microphoneGuardMenuItem: NSMenuItem?
     private var currentInputMenuItem: NSMenuItem?
     private var lastBlockedInputMenuItem: NSMenuItem?
+    private let settingsNavigation = SettingsNavigation()
     private var settingsWindowController: NSWindowController?
     private let updateService = UpdateService()
     private var transcriptionTask: Task<Void, Never>?  // C6: Cancellable task handle
     private var retranscribeTask: Task<Void, Never>?  // H1: Cancellable retranscribe task
+    private var pendingRetryTasks: [UUID: Task<Void, Never>] = [:]
     private var retryTask: Task<Void, Never>?  // Cancellable retry task handle
     private var isProcessingHotkey = false  // H3: Debounce flag
 
     func applicationDidFinishLaunching(_ notification: Notification) {
         AppDelegate.shared = self
+        if Bundle.main.bundleURL.pathExtension == "app" { UNUserNotificationCenter.current().delegate = self }
         print("SuperWhisper launching...")
 
         // Create services
@@ -193,7 +198,7 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMenuDele
         menu.addItem(NSMenuItem.separator())
 
         // Pending transcriptions item (hidden when no pending)
-        let pendingItem = NSMenuItem(title: "No pending transcriptions", action: #selector(showSettings), keyEquivalent: "")
+        let pendingItem = NSMenuItem(title: "No pending transcriptions", action: #selector(showHistory), keyEquivalent: "")
         pendingItem.target = self
         pendingItem.isHidden = true
         self.pendingMenuItem = pendingItem
@@ -227,6 +232,7 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMenuDele
     }
 
     func menuNeedsUpdate(_ menu: NSMenu) {
+        updatePendingBadge()
         refreshMicrophoneGuardMenuItems()
     }
 
@@ -260,6 +266,12 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMenuDele
         }
     }
 
+    nonisolated func userNotificationCenter(_ center: UNUserNotificationCenter,
+                                            willPresent notification: UNNotification) async -> UNNotificationPresentationOptions {
+        // The sound preference is handled independently at dictation completion.
+        [.banner, .list]
+    }
+
     @objc private func startDictationFromMenu() {
         handleHotkeyPressed()
     }
@@ -272,9 +284,15 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMenuDele
         openSettingsWindow(tab: .general)
     }
 
+    func openAIShortcutSettings() {
+        openSettingsWindow(tab: .aiShortcuts)
+    }
+
     private func openSettingsWindow(tab: SettingsWindow.SettingsTab) {
+        settingsNavigation.selectedTab = tab
         // If settings window already exists, bring it to front
-        if let controller = settingsWindowController, let window = controller.window, window.isVisible {
+        if let controller = settingsWindowController, let window = controller.window {
+            if window.isMiniaturized { window.deminiaturize(nil) }
             window.makeKeyAndOrderFront(nil)
             NSApp.activate(ignoringOtherApps: true)
             return
@@ -285,7 +303,7 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMenuDele
               let pendingService = pendingService,
               let audioPersistence = audioPersistence else { return }
 
-        let settingsView = SettingsWindow(initialTab: tab)
+        let settingsView = SettingsWindow(navigation: settingsNavigation)
             .environmentObject(settingsService)
             .environmentObject(historyService)
             .environmentObject(pendingService)
@@ -347,6 +365,9 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMenuDele
         switch appState.currentState {
         case .idle:
             startRecording()
+        case .success:
+            appState.transition(to: .idle)
+            startRecording()
         case .recording:
             stopRecording()
         default:
@@ -355,7 +376,11 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMenuDele
     }
 
     private func startRecording() {
-        guard let appState = appState, let audioService = audioService else { return }
+        startRecording(destination: pasteService?.captureDestination())
+    }
+
+    private func startRecording(destination: PasteService.Destination?) {
+        guard let appState, appState.currentState == .idle, let audioService else { return }
 
         // Check API key first
         guard let settingsService = settingsService, settingsService.hasAPIKey else {
@@ -371,7 +396,7 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMenuDele
             AVCaptureDevice.requestAccess(for: .audio) { [weak self] granted in
                 DispatchQueue.main.async {
                     if granted {
-                        self?.startRecording()
+                        self?.startRecording(destination: destination)
                     } else {
                         appState.transition(to: .error("Microphone access denied. Enable in System Settings → Privacy."))
                         self?.overlayPanel?.showOverlay()
@@ -381,6 +406,7 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMenuDele
             return
         }
 
+        dictationDestination = destination
         appState.transition(to: .recording)
         overlayPanel?.showOverlay()
 
@@ -488,7 +514,8 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMenuDele
             }
 
             do {
-                let text = try await transcriptionService.transcribe(audioFileURL: persistedURL)
+                let result = try await transcriptionService.transcribeResult(audioFileURL: persistedURL)
+                let text = result.text
 
                 // Step 5: Success — save to history, paste
                 await MainActor.run {
@@ -499,8 +526,8 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMenuDele
                     if TranscriptionService.hasSpokenContent(trimmed) {
                         self.historyService?.addEntry(
                             text: trimmed,
-                            model: model,
-                            language: language,
+                            model: result.model,
+                            language: result.language,
                             durationSeconds: recordingDuration,
                             audioFilename: persistedURL.lastPathComponent
                         )
@@ -580,8 +607,8 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMenuDele
             }
 
             do {
-                let text = try await transcriptionService.transcribe(audioFileURL: fileToTranscribe)
-                let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
+                let result = try await transcriptionService.transcribeResult(audioFileURL: fileToTranscribe)
+                let trimmed = result.text.trimmingCharacters(in: .whitespacesAndNewlines)
                 guard !Task.isCancelled else {
                     await MainActor.run { completion(false, nil) }
                     return
@@ -589,8 +616,8 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMenuDele
 
                 await MainActor.run {
                     if TranscriptionService.hasSpokenContent(trimmed) {
-                        let model = self.settingsService?.selectedModel.rawValue ?? entry.model
-                        let language = self.settingsService?.selectedLanguage.rawValue ?? entry.language
+                        let model = result.model
+                        let language = result.language
                         // H4: Only remove if entry still exists (prevents duplicate on race)
                         if historyService.entries.contains(where: { $0.id == entryId }) {
                             historyService.removeEntry(entry)
@@ -615,64 +642,46 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMenuDele
         }
     }
 
-    /// Retry a pending transcription. Called from the UI.
+    /// Retry tasks are reserved by ID before the first network suspension.
     func retryPendingTranscription(id: UUID) {
-        // Clear overlay retry callback since this is a background retry
-        transcriptionService?.onRetryAttempt = nil
-
-        retryTask = Task {
-            await retryPendingTranscriptionAsync(id: id)
+        guard pendingRetryTasks[id] == nil else { return }
+        pendingRetryTasks[id] = Task { [weak self] in
+            guard let self else { return }
+            defer { self.pendingRetryTasks[id] = nil }
+            await self.retryPendingTranscriptionAsync(id: id)
         }
     }
 
-    /// Retry all pending transcriptions sequentially to avoid rate limiting.
     func retryAllPending() {
-        guard let pendingService = pendingService else { return }
-        let ids = pendingService.entries.map { $0.id }
-
-        retryTask = Task {
-            for id in ids {
+        guard retryTask == nil, let pendingService else { return }
+        retryTask = Task { [weak self] in
+            guard let self else { return }
+            defer { self.retryTask = nil }
+            let ids = await MainActor.run { pendingService.retryableIDs }
+            for (index, id) in ids.enumerated() {
+                if index > 0 { try? await Task.sleep(nanoseconds: 2_000_000_000) }
                 guard !Task.isCancelled else { break }
-                await retryPendingTranscriptionAsync(id: id)
-                try? await Task.sleep(nanoseconds: 2_000_000_000) // 2s between retries
+                await self.retryPendingTranscriptionAsync(id: id)
             }
         }
     }
 
     private func retryPendingTranscriptionAsync(id: UUID) async {
-        guard let pendingService = pendingService,
-              let audioPersistence = audioPersistence,
-              let transcriptionService = transcriptionService,
-              let entry = pendingService.entries.first(where: { $0.id == id }) else { return }
-
+        guard let pendingService, let audioPersistence, let transcriptionService,
+              let entry = await MainActor.run(body: { pendingService.reserveRetry(id: id) }) else { return }
         let audioURL = audioPersistence.audioDirectory.appendingPathComponent(entry.audioFilename)
-
-        guard FileManager.default.fileExists(atPath: audioURL.path) else {
-            await MainActor.run {
-                pendingService.updateStatus(id: id, status: .failed, error: "Audio file not found")
-            }
-            return
-        }
-
-        // C3: Set retrying AFTER all guards pass, so status is never stuck
-        await MainActor.run {
-            pendingService.updateStatus(id: id, status: .retrying)
-        }
-
         do {
-            let text = try await transcriptionService.transcribe(audioFileURL: audioURL)
-            let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
-
+            try Task.checkCancellation()
+            guard FileManager.default.fileExists(atPath: audioURL.path) else { throw TranscriptionError.audioFileMissing }
+            let result = try await transcriptionService.transcribeResult(audioFileURL: audioURL)
+            try Task.checkCancellation()
+            let trimmed = result.text.trimmingCharacters(in: .whitespacesAndNewlines)
             await MainActor.run {
+                // A removed entry must never be resurrected by a late result.
+                guard pendingService.entries.contains(where: { $0.id == id }) else { return }
                 if TranscriptionService.hasSpokenContent(trimmed) {
-                    // C2: Pass audioFilename so entry has play/retranscribe
-                    self.historyService?.addEntry(
-                        text: trimmed,
-                        model: entry.model,
-                        language: entry.language,
-                        durationSeconds: entry.durationSeconds,
-                        audioFilename: entry.audioFilename
-                    )
+                    self.historyService?.addEntry(text: trimmed, model: result.model, language: result.language,
+                                                  durationSeconds: entry.durationSeconds, audioFilename: entry.audioFilename)
                 }
                 pendingService.removePending(id: id)
                 self.updatePendingBadge()
@@ -684,44 +693,44 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMenuDele
         }
     }
 
-    // H4: Flattened paste flow with state guards at each step
     private func pasteText(_ text: String) {
-        guard let appState = appState,
-              let pasteService = pasteService,
-              let settingsService = settingsService else { return }
-
-        // A silent take comes back empty (or only punctuation): pasting it would wipe the clipboard and send Cmd+V for nothing,
-        // and the success state would claim a paste that never happened. Just close the overlay.
+        guard let appState, let pasteService, let settingsService else { return }
         guard TranscriptionService.hasSpokenContent(text) else {
             overlayPanel?.hideOverlay()
             appState.transition(to: .idle)
             return
         }
-
-        if settingsService.autoPasteEnabled {
-            overlayPanel?.hideOverlay()
-
-            DispatchQueue.main.asyncAfter(deadline: .now() + 0.3) { [weak self] in
-                guard appState.currentState == .processing else { return }
-                pasteService.pasteText(text)
-                appState.transition(to: .success)
-
-                DispatchQueue.main.asyncAfter(deadline: .now() + 0.2) { [weak self] in
-                    guard appState.currentState == .success else { return }
-                    self?.overlayPanel?.showOverlay()
-
-                    DispatchQueue.main.asyncAfter(deadline: .now() + 1.5) { [weak self] in
-                        guard appState.currentState == .success else { return }
-                        self?.overlayPanel?.hideOverlay()
-                        appState.transition(to: .idle)
-                    }
+        let destination = dictationDestination
+        dictationDestination = nil
+        let autoPaste = settingsService.autoPasteEnabled
+        Task { @MainActor [weak self] in
+            guard let self, appState.currentState == .processing else { return }
+            var needsCopy = true
+            var message = "Texto salvo no histórico"
+            if autoPaste {
+                do {
+                    try await pasteService.pasteText(text, to: destination)
+                    needsCopy = false
+                    message = "Texto inserido"
+                } catch is CancellationError {
+                    return
+                } catch {
+                    message = error.localizedDescription
                 }
             }
-        } else {
+            guard appState.currentState == .processing else { return }
+            appState.deliveryNeedsCopy = needsCopy
+            appState.completionMessage = message
             appState.transition(to: .success)
-            DispatchQueue.main.asyncAfter(deadline: .now() + 2.0) { [weak self] in
-                guard appState.currentState == .success else { return }
-                self?.overlayPanel?.hideOverlay()
+            self.overlayPanel?.showOverlay()
+            DictationCompletionService.completed(message: message,
+                                                 notificationEnabled: settingsService.showNotification,
+                                                 soundEnabled: settingsService.playSoundOnCompletion)
+            // Recovery remains available until the operator copies, dismisses, or starts a new take.
+            if !needsCopy {
+                try? await Task.sleep(nanoseconds: 1_500_000_000)
+                guard appState.currentState == .success, appState.transcribedText == text else { return }
+                self.overlayPanel?.hideOverlay()
                 appState.transition(to: .idle)
             }
         }
@@ -776,6 +785,8 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMenuDele
         retranscribeTask?.cancel()
         retranscribeTask = nil
         retryTask?.cancel()
+        pendingRetryTasks.values.forEach { $0.cancel() }
+        pendingRetryTasks.removeAll()
         retryTask = nil
 
         // Stop recording if active and save audio
