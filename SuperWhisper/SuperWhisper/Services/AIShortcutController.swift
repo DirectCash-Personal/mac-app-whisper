@@ -25,6 +25,7 @@ final class AIShortcutController: NSObject, NSWindowDelegate {
     private var stopped = false
     private var executionTask: Task<Void, Never>?
     private var replacementTask: Task<Void, Never>?
+    private var sourceApplication: NSRunningApplication?
     private var resultPanel: AIShortcutResultPanel?
     private var resultTextView: NSTextView?
     private var copyButton: NSButton?
@@ -150,6 +151,7 @@ final class AIShortcutController: NSObject, NSWindowDelegate {
         guard executionTask == nil, replacementTask == nil, preferences.enabled, !stopped else { return }
         let identifiers: [UInt32: String] = [1: "d", 2: "t", 3: "p"]
         guard let actionID = identifiers[identifier], let action = preferences.action(for: actionID) else { return }
+        sourceApplication = NSWorkspace.shared.frontmostApplication
         guard !action.prompt.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
             showMessage("Configure o prompt de \(action.title) em Ajustes > Atalhos de IA.")
             return
@@ -167,7 +169,7 @@ final class AIShortcutController: NSObject, NSWindowDelegate {
                 try Task.checkCancellation()
                 capturedSelection = selection
                 generatedText = nil
-                showPanel(title: action.title, text: "Processando…", result: false)
+                showPanel(title: action.title, text: "Processando…", result: false, focusResult: action.outputMode == "preview")
                 let prompt = try AIShortcutPrompt.prepare(template: action.prompt, selection: selection?.text) {
                     NSPasteboard.general.string(forType: .string) ?? ""
                 }
@@ -203,16 +205,26 @@ final class AIShortcutController: NSObject, NSWindowDelegate {
         copyButton?.isEnabled = result
         replaceButton?.isEnabled = result && capturedSelection?.canReplace == true
         panelStatus?.stringValue = result ? "Resultado" : title
-        if result && focusResult {
-            resultPanel?.makeKeyAndOrderFront(nil)
-        } else {
-            resultPanel?.orderFrontRegardless()
+        guard let panel = resultPanel else { return }
+        if !panel.isVisible, let screen = NSScreen.screens.first(where: { $0.frame.contains(NSEvent.mouseLocation) }) ?? NSScreen.main {
+            let frame = screen.visibleFrame
+            panel.setFrameOrigin(NSPoint(x: frame.midX - panel.frame.width / 2,
+                                         y: frame.midY - panel.frame.height / 2))
+        }
+        // Capture happens before presentation. An accessory app launched hidden must
+        // explicitly unhide before the WindowServer can display its first panel.
+        if NSApp.isHidden { NSApp.unhideWithoutActivation() }
+        panel.orderFrontRegardless()
+        let frontApplication = NSWorkspace.shared.frontmostApplication
+        if focusResult && (frontApplication == sourceApplication || NSApp.isActive) {
+            NSApp.activate(ignoringOtherApps: true)
+            panel.makeKeyAndOrderFront(nil)
         }
     }
 
     private func makePanel() {
         let panel = AIShortcutResultPanel(contentRect: NSRect(x: 0, y: 0, width: 620, height: 400),
-                            styleMask: [.titled, .closable, .resizable, .nonactivatingPanel],
+                            styleMask: [.titled, .closable, .resizable],
                             backing: .buffered, defer: false)
         panel.closeAction = { [weak self] in self?.closePanel() }
         panel.replaceAction = { [weak self] in
@@ -221,6 +233,8 @@ final class AIShortcutController: NSObject, NSWindowDelegate {
         }
         panel.delegate = self
         panel.isReleasedWhenClosed = false
+        panel.isFloatingPanel = true
+        panel.collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary, .transient]
         panel.level = .floating
         panel.hidesOnDeactivate = false
         panel.minSize = NSSize(width: 420, height: 250)
@@ -263,7 +277,6 @@ final class AIShortcutController: NSObject, NSWindowDelegate {
             controls.bottomAnchor.constraint(equalTo: content.bottomAnchor, constant: -12)
         ])
         status.setContentHuggingPriority(.defaultLow, for: .horizontal)
-        panel.center()
         resultPanel = panel
         resultTextView = textView
         copyButton = copy
@@ -274,6 +287,7 @@ final class AIShortcutController: NSObject, NSWindowDelegate {
     func windowShouldClose(_ sender: NSWindow) -> Bool {
         executionTask?.cancel()
         replacementTask?.cancel()
+        returnFocusAfterDismissal()
         return true
     }
 
@@ -281,6 +295,13 @@ final class AIShortcutController: NSObject, NSWindowDelegate {
         executionTask?.cancel()
         replacementTask?.cancel()
         resultPanel?.orderOut(nil)
+        returnFocusAfterDismissal()
+    }
+
+    private func returnFocusAfterDismissal() {
+        if NSApp.isActive, let sourceApplication, sourceApplication != .current, !sourceApplication.isTerminated {
+            sourceApplication.activate(options: [])
+        }
     }
 
     @objc private func copyResult(_ sender: Any?) {
