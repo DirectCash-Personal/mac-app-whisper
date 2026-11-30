@@ -132,11 +132,12 @@ final class AIShortcutController: NSObject, NSWindowDelegate {
         }
         let rawKeyCode = event.getIntegerValueField(.keyboardEventKeycode)
         guard rawKeyCode >= 0, rawKeyCode <= Int64(UInt16.max) else { return Unmanaged.passUnretained(event) }
+        let normalizedModifiers = AIShortcutKeyboardModifiers.normalized(keyCode: UInt32(rawKeyCode), flags: event.flags)
         let decision = keyRouter.route(
-            keyCode: UInt32(rawKeyCode), modifiers: AIShortcutKeyRouter.carbonModifiers(for: event.flags),
+            keyCode: UInt32(rawKeyCode), modifiers: normalizedModifiers ?? 0,
             isKeyDown: type == .keyDown, isKeyUp: type == .keyUp,
             isRepeat: event.getIntegerValueField(.keyboardEventAutorepeat) != 0,
-            hasAdditionalModifiers: !event.flags.intersection([.maskSecondaryFn, .maskHelp]).isEmpty,
+            hasAdditionalModifiers: normalizedModifiers == nil,
             bindings: preferences.actions, enabled: preferences.enabled,
             isRecording: preferences.isRecordingShortcut
         )
@@ -454,6 +455,28 @@ private final class AIShortcutResultPanel: NSPanel {
     }
 }
 
+/// Quartz marks F-keys and navigation keys with the same flag as the physical Fn modifier.
+/// The recorder and HID router normalize that flag using the actual key code.
+enum AIShortcutKeyboardModifiers {
+    private static let functionAndNavigationKeys = Set([
+        kVK_F1, kVK_F2, kVK_F3, kVK_F4, kVK_F5, kVK_F6, kVK_F7, kVK_F8, kVK_F9, kVK_F10,
+        kVK_F11, kVK_F12, kVK_F13, kVK_F14, kVK_F15, kVK_F16, kVK_F17, kVK_F18, kVK_F19, kVK_F20,
+        kVK_LeftArrow, kVK_RightArrow, kVK_DownArrow, kVK_UpArrow,
+        kVK_Home, kVK_End, kVK_PageUp, kVK_PageDown, kVK_ForwardDelete
+    ].map { UInt32($0) })
+
+    static func normalized(keyCode: UInt32, flags: CGEventFlags) -> UInt32? {
+        guard !flags.contains(.maskHelp) else { return nil }
+        if flags.contains(.maskSecondaryFn), !functionAndNavigationKeys.contains(keyCode) { return nil }
+        var modifiers: UInt32 = 0
+        if flags.contains(.maskCommand) { modifiers |= UInt32(cmdKey) }
+        if flags.contains(.maskControl) { modifiers |= UInt32(controlKey) }
+        if flags.contains(.maskAlternate) { modifiers |= UInt32(optionKey) }
+        if flags.contains(.maskShift) { modifiers |= UInt32(shiftKey) }
+        return modifiers
+    }
+}
+
 enum AIShortcutKeyDecision: Equatable {
     case pass
     case consume
@@ -465,18 +488,10 @@ struct AIShortcutKeyRouter {
     private var pressedKeys: Set<UInt32> = []
     var hasPressedKeys: Bool { !pressedKeys.isEmpty }
 
-    static func carbonModifiers(for flags: CGEventFlags) -> UInt32 {
-        var result: UInt32 = 0
-        if flags.contains(.maskCommand) { result |= UInt32(cmdKey) }
-        if flags.contains(.maskControl) { result |= UInt32(controlKey) }
-        if flags.contains(.maskAlternate) { result |= UInt32(optionKey) }
-        if flags.contains(.maskShift) { result |= UInt32(shiftKey) }
-        return result
-    }
-
     static func configurationError(for actions: [AIShortcutAction]) -> String? {
         var combinations: Set<String> = []
         for action in actions {
+            if action.isCustom && action.keyCode == 0 && action.modifiers == 0 { continue }
             guard AIShortcutAction.isValidGlobalShortcut(keyCode: action.keyCode, modifiers: action.modifiers) else {
                 return "Há atalhos sem uma combinação válida. Grave as teclas nos Ajustes."
             }

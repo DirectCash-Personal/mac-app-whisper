@@ -8,6 +8,7 @@ struct ShortcutRecorderView: View {
     @Binding var keyCode: UInt32
     @Binding var modifiers: UInt32
     var onRecordingChanged: (Bool) -> Void = { _ in }
+    var onShortcutRecorded: ((UInt32, UInt32) -> Void)? = nil
     @State private var isRecording = false
     @State private var isHovering = false
     @State private var liveModifiers: NSEvent.ModifierFlags = []
@@ -146,8 +147,14 @@ struct ShortcutRecorderView: View {
             }
 
             // Accept the shortcut
+            guard let carbonModifiers = AIShortcutKeyboardModifiers.normalized(
+                keyCode: eventKeyCode, flags: CGEventFlags(rawValue: UInt64(event.modifierFlags.rawValue))) else {
+                NSSound.beep()
+                return nil
+            }
             self.keyCode = eventKeyCode
-            self.modifiers = pressedMods.carbonFlags
+            self.modifiers = carbonModifiers
+            onShortcutRecorded?(eventKeyCode, carbonModifiers)
             finishRecording()
             return nil
         }

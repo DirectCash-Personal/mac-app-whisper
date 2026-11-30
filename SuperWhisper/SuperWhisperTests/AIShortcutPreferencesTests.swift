@@ -74,4 +74,24 @@ final class AIShortcutPreferencesTests: XCTestCase {
         XCTAssertEqual(preferences.action(for: "d"), originalAction)
         XCTAssertTrue(AIShortcutAction.isValidGlobalShortcut(keyCode: 0, modifiers: UInt32(optionKey | shiftKey)))
     }
+
+    func testDictationCollisionValidationCoversEnablingResetAndExactF5Combination() throws {
+        let preferences = AIShortcutPreferences(defaults: isolatedDefaults)
+        try preferences.updateShortcut(id: "d", keyCode: 2, modifiers: UInt32(controlKey))
+        XCTAssertThrowsError(try preferences.validateDictationBindings(keyCode: 2, modifiers: UInt32(controlKey),
+                                                                      customEnabled: true, forceF5: true))
+        XCTAssertNoThrow(try preferences.validateDictationBindings(keyCode: 2, modifiers: UInt32(controlKey),
+                                                                 customEnabled: false, forceF5: true))
+        try preferences.updateShortcut(id: "d", keyCode: 96, modifiers: UInt32(cmdKey))
+        XCTAssertNoThrow(try preferences.validateDictationBindings(keyCode: 2, modifiers: UInt32(controlKey),
+                                                                 customEnabled: true, forceF5: true))
+        let customID = preferences.createAction()
+        let actionIndex = try XCTUnwrap(preferences.actions.firstIndex { $0.id == customID })
+        preferences.actions[actionIndex].keyCode = 96
+        preferences.actions[actionIndex].modifiers = 0
+        XCTAssertThrowsError(try preferences.validateDictationBindings(keyCode: 2, modifiers: UInt32(controlKey),
+                                                                      customEnabled: true, forceF5: true))
+        XCTAssertNoThrow(try preferences.validateDictationBindings(keyCode: 2, modifiers: UInt32(controlKey),
+                                                                 customEnabled: true, forceF5: false))
+    }
 }

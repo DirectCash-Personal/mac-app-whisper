@@ -138,9 +138,9 @@ private struct AIShortcutActionEditor: View {
     var body: some View {
         VStack(alignment: .leading, spacing: AppSpacing.sm) {
             HStack(alignment: .center, spacing: AppSpacing.md) {
-                ShortcutRecorderView(keyCode: $recordedKeyCode, modifiers: $recordedModifiers) { recording in
+                ShortcutRecorderView(keyCode: $recordedKeyCode, modifiers: $recordedModifiers, onRecordingChanged: { recording in
                     preferences.isRecordingShortcut = recording
-                }
+                })
                 VStack(alignment: .leading, spacing: AppSpacing.sm) {
                     Button("Aplicar atalho") { applyShortcut() }
                     if !shortcutError.isEmpty {
@@ -221,7 +221,7 @@ private struct AIShortcutActionEditor: View {
             shortcutError = "Combinação já usada pela transcrição."
             return
         }
-        if settingsService.forceF5DictationKey && recordedKeyCode == 96 {
+        if settingsService.forceF5DictationKey && recordedKeyCode == 96 && recordedModifiers == 0 {
             shortcutError = "F5 está reservado para a transcrição."
             return
         }

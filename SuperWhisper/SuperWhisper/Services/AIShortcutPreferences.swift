@@ -124,6 +124,15 @@ final class AIShortcutPreferences: ObservableObject {
         actions[actionIndex] = changedAction
     }
 
+    func validateDictationBindings(keyCode: UInt32, modifiers: UInt32, customEnabled: Bool, forceF5: Bool) throws {
+        if let conflict = actions.first(where: {
+            (customEnabled && $0.keyCode == keyCode && $0.modifiers == modifiers) ||
+            (forceF5 && $0.keyCode == 96 && $0.modifiers == 0)
+        }) {
+            throw ShortcutValidationError.alreadyUsed(conflict.title)
+        }
+    }
+
     enum ShortcutValidationError: LocalizedError {
         case invalidCombination
         case alreadyUsed(String)

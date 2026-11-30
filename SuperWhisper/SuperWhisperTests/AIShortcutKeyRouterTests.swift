@@ -1,5 +1,6 @@
 import XCTest
 import Carbon.HIToolbox
+import AppKit
 @testable import SuperWhisper
 
 final class AIShortcutKeyRouterTests: XCTestCase {
@@ -9,6 +10,55 @@ final class AIShortcutKeyRouterTests: XCTestCase {
     private func action(_ identifier: String, keyCode: UInt32, modifiers: UInt32) -> AIShortcutAction {
         AIShortcutAction(id: identifier, title: identifier, prompt: "Revise {selection}", model: "gpt-6.2-sol",
                          effort: "low", anthropic: false, outputMode: "preview", keyCode: keyCode, modifiers: modifiers)
+    }
+
+    func testRecordedCommandF6TranslatesOriginalCocoaFlagsThroughHIDRouter() throws {
+        let originalModifiers: NSEvent.ModifierFlags = [.command, .function]
+        let originalFlags = CGEventFlags(rawValue: UInt64(originalModifiers.rawValue))
+        let recordedModifiers = try XCTUnwrap(AIShortcutKeyboardModifiers.normalized(keyCode: UInt32(kVK_F6), flags: originalFlags))
+        XCTAssertEqual(recordedModifiers, UInt32(cmdKey))
+        let savedAction = action("command-f6", keyCode: UInt32(kVK_F6), modifiers: recordedModifiers)
+        var router = AIShortcutKeyRouter()
+        let routedModifiers = try XCTUnwrap(AIShortcutKeyboardModifiers.normalized(keyCode: UInt32(kVK_F6), flags: originalFlags))
+        XCTAssertEqual(router.route(keyCode: UInt32(kVK_F6), modifiers: routedModifiers,
+                                    isKeyDown: true, isKeyUp: false, bindings: [savedAction],
+                                    enabled: true, isRecording: false), .invoke("command-f6"))
+        XCTAssertEqual(router.route(keyCode: UInt32(kVK_F6), modifiers: 0, isKeyDown: false, isKeyUp: true,
+                                    bindings: [savedAction], enabled: true, isRecording: false), .consume)
+    }
+
+    func testNavigationFunctionFlagUsesTheSameStoredAndRuntimeCombination() throws {
+        let originalModifiers: NSEvent.ModifierFlags = [.control, .option, .shift, .function, .numericPad]
+        let flags = CGEventFlags(rawValue: UInt64(originalModifiers.rawValue))
+        for keyCode in [kVK_UpArrow, kVK_DownArrow, kVK_LeftArrow, kVK_RightArrow,
+                        kVK_Home, kVK_End, kVK_PageUp, kVK_PageDown, kVK_ForwardDelete] {
+            let keyCode = UInt32(keyCode)
+            let modifiers = try XCTUnwrap(AIShortcutKeyboardModifiers.normalized(keyCode: keyCode, flags: flags))
+            XCTAssertEqual(modifiers, UInt32(controlKey | optionKey | shiftKey))
+            var router = AIShortcutKeyRouter()
+            let savedAction = action("navigation", keyCode: keyCode, modifiers: modifiers)
+            XCTAssertEqual(router.route(keyCode: keyCode, modifiers: modifiers, isKeyDown: true, isKeyUp: false,
+                                        bindings: [savedAction], enabled: true, isRecording: false), .invoke("navigation"))
+        }
+    }
+
+    func testFunctionLetterIsRejectedBySharedRecorderAndRouterTranslation() {
+        let originalModifiers: NSEvent.ModifierFlags = [.command, .function]
+        let flags = CGEventFlags(rawValue: UInt64(originalModifiers.rawValue))
+        let modifiers = AIShortcutKeyboardModifiers.normalized(keyCode: UInt32(kVK_ANSI_D), flags: flags)
+        XCTAssertNil(modifiers)
+        var router = AIShortcutKeyRouter()
+        let savedAction = action("command-d", keyCode: UInt32(kVK_ANSI_D), modifiers: UInt32(cmdKey))
+        XCTAssertEqual(router.route(keyCode: UInt32(kVK_ANSI_D), modifiers: modifiers ?? 0,
+                                    isKeyDown: true, isKeyUp: false, hasAdditionalModifiers: modifiers == nil,
+                                    bindings: [savedAction], enabled: true, isRecording: false), .pass)
+    }
+
+    func testIntentionallyUnboundCustomActionDoesNotReportInvalidConfiguration() {
+        let unboundAction = action("new-custom", keyCode: 0, modifiers: 0)
+        XCTAssertNil(AIShortcutKeyRouter.configurationError(for: AIShortcutAction.initialActions + [unboundAction]))
+        let invalidBoundAction = action("invalid-custom", keyCode: 2, modifiers: UInt32(shiftKey))
+        XCTAssertNotNil(AIShortcutKeyRouter.configurationError(for: [invalidBoundAction]))
     }
 
     func testOriginalDTPBindingsInvokeTheirSavedAction() {
@@ -108,8 +158,8 @@ final class AIShortcutKeyRouterTests: XCTestCase {
     }
 
     func testEventModifiersMatchCarbonStoredBindingsAndIgnoreCapsLockState() {
-        XCTAssertEqual(AIShortcutKeyRouter.carbonModifiers(for: [.maskCommand, .maskShift, .maskAlphaShift]), commandShift)
-        XCTAssertEqual(AIShortcutKeyRouter.carbonModifiers(for: [.maskControl, .maskAlternate]), UInt32(controlKey | optionKey))
+        XCTAssertEqual(AIShortcutKeyboardModifiers.normalized(keyCode: 2, flags: [.maskCommand, .maskShift, .maskAlphaShift]), commandShift)
+        XCTAssertEqual(AIShortcutKeyboardModifiers.normalized(keyCode: 2, flags: [.maskControl, .maskAlternate]), UInt32(controlKey | optionKey))
         XCTAssertNil(AIShortcutKeyRouter.configurationError(for: AIShortcutAction.initialActions))
     }
 }
