@@ -7,6 +7,7 @@
 	objects = {
 
 /* Begin PBXBuildFile section */
+		007699EEA0941CB0F7D45193 /* AIShortcutSelectionTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = AF99C56DBDB4DE3F7C7CDAC1 /* AIShortcutSelectionTests.swift */; };
 		018A9BFADEB4D922FD5D1BA1 /* WaveformView.swift in Sources */ = {isa = PBXBuildFile; fileRef = 4ECBEE61BD345623663AE9A8 /* WaveformView.swift */; };
 		091E9A37833716E9DB7F4450 /* AIShortcutChatTranscriptTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = B7D2CB31FA279B5E7EB2C3E0 /* AIShortcutChatTranscriptTests.swift */; };
 		09D3675FBCDC7486C65BF0F1 /* AIShortcutReplyMetadataTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = DD6BB23FEC7505DADAEC87F4 /* AIShortcutReplyMetadataTests.swift */; };
@@ -121,6 +122,7 @@
 		A5BD4A9340BDA9E36CFCFC82 /* AIShortcutMarkdownView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = AIShortcutMarkdownView.swift; sourceTree = "<group>"; };
 		ABF742A8E6C09689DC3612D0 /* SettingsWindow.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = SettingsWindow.swift; sourceTree = "<group>"; };
 		AD929264D6FE66B737ED4328 /* GeneralSettingsView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = GeneralSettingsView.swift; sourceTree = "<group>"; };
+		AF99C56DBDB4DE3F7C7CDAC1 /* AIShortcutSelectionTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = AIShortcutSelectionTests.swift; sourceTree = "<group>"; };
 		B00F02DD9DFDAF17F6D4EEB1 /* PendingTranscriptionService.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = PendingTranscriptionService.swift; sourceTree = "<group>"; };
 		B443FFC400B0A02471DEDC1F /* SuperWhisperTests.xctest */ = {isa = PBXFileReference; explicitFileType = wrapper.cfbundle; includeInIndex = 0; path = SuperWhisperTests.xctest; sourceTree = BUILT_PRODUCTS_DIR; };
 		B4A32862973C34D393CE099E /* TranscriptionHistoryService.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = TranscriptionHistoryService.swift; sourceTree = "<group>"; };
@@ -170,6 +172,7 @@
 				7B1AF299A211A6F89C4F60A2 /* AIShortcutPromptTests.swift */,
 				0E664351D65243C82C7F0D2F /* AIShortcutRecoveryTests.swift */,
 				DD6BB23FEC7505DADAEC87F4 /* AIShortcutReplyMetadataTests.swift */,
+				AF99C56DBDB4DE3F7C7CDAC1 /* AIShortcutSelectionTests.swift */,
 				3124CAA89A5698EA0AF6F286 /* AppStateTests.swift */,
 				5EDDFFCB9C3E53D0398997DF /* DictationDeliveryTests.swift */,
 				E3C8D875BFBBF6DDF20C1628 /* SettingsServiceTests.swift */,
@@ -494,6 +497,7 @@
 				936463B8046A6515CDF2D439 /* AIShortcutPromptTests.swift in Sources */,
 				1DF859E459B4F88CECD24DDE /* AIShortcutRecoveryTests.swift in Sources */,
 				09D3675FBCDC7486C65BF0F1 /* AIShortcutReplyMetadataTests.swift in Sources */,
+				007699EEA0941CB0F7D45193 /* AIShortcutSelectionTests.swift in Sources */,
 				63E0C643ED5F3A4E223A7E1E /* AppStateTests.swift in Sources */,
 				BE899D020B084910636A9E97 /* DictationDeliveryTests.swift in Sources */,
 				5EE936085B96BB83E42A2112 /* SettingsServiceTests.swift in Sources */,
@@ -551,7 +555,7 @@
 				CODE_SIGN_IDENTITY = "SuperWhisper Developer";
 				CODE_SIGN_STYLE = Manual;
 				COPY_PHASE_STRIP = NO;
-				CURRENT_PROJECT_VERSION = 202611301814;
+				CURRENT_PROJECT_VERSION = 202612011505;
 				DEBUG_INFORMATION_FORMAT = dwarf;
 				ENABLE_HARDENED_RUNTIME = NO;
 				ENABLE_STRICT_OBJC_MSGSEND = YES;
@@ -572,7 +576,7 @@
 				GCC_WARN_UNUSED_VARIABLE = YES;
 				INFOPLIST_FILE = SuperWhisper/Info.plist;
 				MACOSX_DEPLOYMENT_TARGET = 14.0;
-				MARKETING_VERSION = 1.5.1;
+				MARKETING_VERSION = 1.6.0;
 				MTL_ENABLE_DEBUG_INFO = INCLUDE_SOURCE;
 				MTL_FAST_MATH = YES;
 				ONLY_ACTIVE_ARCH = YES;
@@ -678,7 +682,7 @@
 				CODE_SIGN_IDENTITY = "SuperWhisper Developer";
 				CODE_SIGN_STYLE = Manual;
 				COPY_PHASE_STRIP = NO;
-				CURRENT_PROJECT_VERSION = 202611301814;
+				CURRENT_PROJECT_VERSION = 202612011505;
 				DEBUG_INFORMATION_FORMAT = "dwarf-with-dsym";
 				ENABLE_HARDENED_RUNTIME = NO;
 				ENABLE_NS_ASSERTIONS = NO;
@@ -693,7 +697,7 @@
 				GCC_WARN_UNUSED_VARIABLE = YES;
 				INFOPLIST_FILE = SuperWhisper/Info.plist;
 				MACOSX_DEPLOYMENT_TARGET = 14.0;
-				MARKETING_VERSION = 1.5.1;
+				MARKETING_VERSION = 1.6.0;
 				MTL_ENABLE_DEBUG_INFO = NO;
 				MTL_FAST_MATH = YES;
 				PRODUCT_BUNDLE_IDENTIFIER = com.superwhisper.app;

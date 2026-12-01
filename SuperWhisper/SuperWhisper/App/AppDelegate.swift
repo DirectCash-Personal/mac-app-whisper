@@ -705,33 +705,34 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMenuDele
         let autoPaste = settingsService.autoPasteEnabled
         Task { @MainActor [weak self] in
             guard let self, appState.currentState == .processing else { return }
-            var needsCopy = true
-            var message = "Texto salvo no histórico"
-            if autoPaste {
-                do {
-                    try await pasteService.pasteText(text, to: destination)
-                    needsCopy = false
-                    message = "Texto inserido"
-                } catch is CancellationError {
-                    return
-                } catch {
-                    message = error.localizedDescription
+            do {
+                let delivery = try await pasteService.deliverDictation(text, to: destination, autoPaste: autoPaste)
+                guard appState.currentState == .processing else { return }
+                appState.deliveryNeedsCopy = delivery.needsCopy
+                appState.completionMessage = delivery.message
+                appState.transition(to: .success)
+                self.overlayPanel?.showOverlay()
+                DictationCompletionService.completed(message: delivery.message,
+                                                     notificationEnabled: settingsService.showNotification,
+                                                     soundEnabled: settingsService.playSoundOnCompletion)
+                // Recovery remains available until the operator copies, dismisses, or starts a new take.
+                if !delivery.needsCopy {
+                    try? await Task.sleep(nanoseconds: 1_500_000_000)
+                    guard appState.currentState == .success, appState.transcribedText == text else { return }
+                    self.overlayPanel?.hideOverlay()
+                    appState.transition(to: .idle)
                 }
-            }
-            guard appState.currentState == .processing else { return }
-            appState.deliveryNeedsCopy = needsCopy
-            appState.completionMessage = message
-            appState.transition(to: .success)
-            self.overlayPanel?.showOverlay()
-            DictationCompletionService.completed(message: message,
-                                                 notificationEnabled: settingsService.showNotification,
-                                                 soundEnabled: settingsService.playSoundOnCompletion)
-            // Recovery remains available until the operator copies, dismisses, or starts a new take.
-            if !needsCopy {
-                try? await Task.sleep(nanoseconds: 1_500_000_000)
-                guard appState.currentState == .success, appState.transcribedText == text else { return }
-                self.overlayPanel?.hideOverlay()
-                appState.transition(to: .idle)
+            } catch is CancellationError {
+                return
+            } catch {
+                guard appState.currentState == .processing else { return }
+                appState.deliveryNeedsCopy = true
+                appState.completionMessage = error.localizedDescription
+                appState.transition(to: .success)
+                self.overlayPanel?.showOverlay()
+                DictationCompletionService.completed(message: error.localizedDescription,
+                                                     notificationEnabled: settingsService.showNotification,
+                                                     soundEnabled: settingsService.playSoundOnCompletion)
             }
         }
     }

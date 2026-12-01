@@ -27,6 +27,65 @@ final class AIShortcutRecoveryTests: XCTestCase {
         XCTAssertTrue(predicate(), file: file, line: line)
     }
 
+    func testLivePreviewArrivesBeforeCompletionAndRetryDoesNotSendPartialHistory() async throws {
+        let (preferences, cleanup) = preferences(actions: [action("stream")])
+        defer { cleanup() }
+        let state = AIShortcutChatState()
+        var pending: CheckedContinuation<AIActionReply, Error>?
+        var requests: [AIShortcutReplyRequest] = []
+        let runtime = AIShortcutRuntime(credentialForAction: { _ in "synthetic" }, prepareInput: { _ in
+            AIShortcutPreparedInput(prompt: "Original", visibleText: "seleção")
+        }, reply: { request, _, onDelta in
+            requests.append(request)
+            onDelta("Primeiro")
+            onDelta(" trecho")
+            return try await withCheckedThrowingContinuation { pending = $0 }
+        }, sourceApplication: { nil }, presentsWindows: false, registersShortcuts: false)
+        let controller = AIShortcutController(settings: SettingsService(), preferences: preferences, chatState: state, runtime: runtime)
+        defer { controller.stop() }
+
+        controller.runShortcut(actionID: "stream")
+        try await waitUntil { state.partialResponse == "Primeiro trecho" }
+        XCTAssertTrue(state.isSending)
+        XCTAssertEqual(state.turns.map(\.role), ["user"])
+        pending?.resume(throwing: AIActionError.incompleteResponse)
+        try await waitUntil { state.canRetry }
+        XCTAssertEqual(state.partialResponse, "Primeiro trecho")
+        state.onRetry()
+        try await waitUntil { requests.count == 2 }
+        XCTAssertEqual(requests[0].messages, requests[1].messages)
+        pending?.resume(returning: AIActionReply(text: "Resposta completa", modelID: "um", effort: "low"))
+        try await waitUntil { !state.isSending }
+        XCTAssertEqual(state.turns.map(\.text), ["seleção", "Resposta completa"])
+        XCTAssertTrue(state.partialResponse.isEmpty)
+
+        state.onRegenerate(AIShortcutChatModelChoice(model: "gpt-6.2-sol", anthropic: false))
+        try await waitUntil { state.partialResponse == "Primeiro trecho" }
+        XCTAssertEqual(state.regeneratingTurnID, state.turns.last?.id)
+        XCTAssertEqual(state.turns.last?.text, "Resposta completa")
+        pending?.resume(throwing: AIActionError.incompleteResponse)
+        try await waitUntil { !state.isSending }
+        XCTAssertEqual(state.modelSummary, "um")
+        XCTAssertEqual(state.turns.last?.text, "Resposta completa")
+        XCTAssertTrue(state.partialResponse.isEmpty)
+        XCTAssertTrue(state.canRegenerate)
+    }
+
+    func testLateDeltasCannotRepopulateANewChatOrClosedPreview() async throws {
+        let state = AIShortcutChatState()
+        let old = state.beginStream(replacing: nil)
+        state.receive("A", for: old)
+        state.receive("B", for: old)
+        let current = state.beginStream(replacing: nil)
+        state.receive("velho", for: old)
+        state.receive("novo", for: current)
+        try await Task.sleep(for: .milliseconds(100))
+        XCTAssertEqual(state.partialResponse, "novo")
+        state.endStream()
+        state.receive("tardio", for: current)
+        XCTAssertTrue(state.partialResponse.isEmpty)
+    }
+
     func testInvalidOpeningPreservesConversationDraftAndOriginalSession() async throws {
         let (preferences, cleanup) = preferences(actions: [action("valid"), action("empty-prompt", prompt: ""),
                                                           action("missing-key"), action("missing-selection")])
@@ -37,7 +96,7 @@ final class AIShortcutRecoveryTests: XCTestCase {
                                        prepareInput: { action in
             if action.id == "missing-selection" { throw AISelectionError.emptySelection }
             return AIShortcutPreparedInput(prompt: "Prompt com seleção", visibleText: "seleção")
-        }, reply: { request, _ in
+        }, reply: { request, _, _ in
             requests.append(request)
             return AIActionReply(text: "Resposta", modelID: "effective-model", effort: "low")
         }, sourceApplication: { nil }, presentsWindows: false, registersShortcuts: false)
@@ -70,7 +129,7 @@ final class AIShortcutRecoveryTests: XCTestCase {
         var calls = 0
         let runtime = AIShortcutRuntime(credentialForAction: { _ in "synthetic-key" }, prepareInput: { _ in
             AIShortcutPreparedInput(prompt: "Prompt", visibleText: "seleção")
-        }, reply: { _, _ in
+        }, reply: { _, _, _ in
             calls += 1
             return AIActionReply(text: "Resposta", modelID: nil, effort: nil)
         }, sourceApplication: { nil }, presentsWindows: false, registersShortcuts: false)
@@ -95,7 +154,7 @@ final class AIShortcutRecoveryTests: XCTestCase {
         var requests: [AIShortcutReplyRequest] = []
         let runtime = AIShortcutRuntime(credentialForAction: { _ in "synthetic-key" }, prepareInput: { _ in
             AIShortcutPreparedInput(prompt: "Prompt", visibleText: destination.text, selection: destination)
-        }, reply: { request, _ in
+        }, reply: { request, _, _ in
             requests.append(request)
             if requests.count == 2 { throw AIActionError.providerFailure(500, "Synthetic request failure") }
             return AIActionReply(text: requests.count == 1 ? "Resposta anterior" : "Resposta recuperada", modelID: nil, effort: nil)
@@ -130,7 +189,7 @@ final class AIShortcutRecoveryTests: XCTestCase {
         var requests: [AIShortcutReplyRequest] = []
         let runtime = AIShortcutRuntime(credentialForAction: { _ in credential }, prepareInput: { _ in
             AIShortcutPreparedInput(prompt: "Prompt estável", visibleText: "seleção")
-        }, reply: { request, apiKey in
+        }, reply: { request, apiKey, _ in
             sentCredentials.append(apiKey)
             requests.append(request)
             if apiKey == "rejected-synthetic-key" { throw AIActionError.providerFailure(401, "Synthetic unauthorized") }
