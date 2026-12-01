@@ -26,6 +26,62 @@ final class DictationDeliveryTests: XCTestCase {
         XCTAssertNil(PasteService.replacingSelection(in: original, range: CFRange(location: Int.max, length: 0), with: "novo"))
     }
 
+    @MainActor func testDeliveryCopiesWhenAutoPasteIsDisabled() async throws {
+        let pasteboard = NSPasteboard(name: NSPasteboard.Name("DictationDeliveryTests.\(UUID().uuidString)"))
+        defer { pasteboard.releaseGlobally() }
+
+        let result = try await PasteService(pasteboard: pasteboard)
+            .deliverDictation("Texto do ditado", to: nil, autoPaste: false)
+
+        XCTAssertEqual(pasteboard.string(forType: .string), "Texto do ditado")
+        XCTAssertTrue(result.copied)
+        XCTAssertFalse(result.inserted)
+        XCTAssertNil(result.copyError)
+        XCTAssertNil(result.insertionError)
+    }
+
+    @MainActor func testDeliveryKeepsAutomaticCopyWhenDestinationIsUnavailable() async throws {
+        let pasteboard = NSPasteboard(name: NSPasteboard.Name("DictationDeliveryTests.\(UUID().uuidString)"))
+        defer { pasteboard.releaseGlobally() }
+
+        let result = try await PasteService(pasteboard: pasteboard)
+            .deliverDictation("Texto recuperável", to: nil, autoPaste: true)
+
+        XCTAssertEqual(pasteboard.string(forType: .string), "Texto recuperável")
+        XCTAssertTrue(result.copied)
+        XCTAssertFalse(result.inserted)
+        XCTAssertNil(result.copyError)
+        XCTAssertEqual(result.insertionError, .unavailable)
+        XCTAssertEqual(result.message, "Texto copiado. O campo de destino está indisponível.")
+    }
+
+    func testDeliveryResultSeparatesCopyFailureFromInsertionFailure() {
+        let copyFailure = PasteService.DictationDeliveryResult(
+            copied: false, inserted: true, copyError: .copyUnavailable, insertionError: nil
+        )
+        let insertionFailure = PasteService.DictationDeliveryResult(
+            copied: true, inserted: false, copyError: nil, insertionError: .changed
+        )
+
+        XCTAssertTrue(copyFailure.needsCopy)
+        XCTAssertEqual(copyFailure.message, "Texto inserido. Não foi possível copiar o texto.")
+        XCTAssertFalse(insertionFailure.needsCopy)
+        XCTAssertEqual(insertionFailure.message, "Texto copiado. O campo ou a seleção mudou.")
+    }
+
+    func testManualRecoveryCopyRunsDismissalAfterCopySucceeds() throws {
+        let pasteboard = NSPasteboard(name: NSPasteboard.Name("DictationDeliveryTests.\(UUID().uuidString)"))
+        defer { pasteboard.releaseGlobally() }
+        var dismissed = false
+
+        try SuccessView.copyRecoveryText("Texto recuperado", to: pasteboard) {
+            dismissed = true
+        }
+
+        XCTAssertEqual(pasteboard.string(forType: .string), "Texto recuperado")
+        XCTAssertTrue(dismissed)
+    }
+
     @MainActor func testUnavailableDestinationRejectsDelivery() async {
         do {
             try await PasteService().pasteText("Teste", to: nil)

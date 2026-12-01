@@ -149,6 +149,11 @@ struct SuccessView: View {
     @EnvironmentObject var appState: AppStateManager
     @State private var copied = false
 
+    static func copyRecoveryText(_ text: String, to pasteboard: NSPasteboard, onCopied: () -> Void) throws {
+        try PasteService.copyText(text, to: pasteboard)
+        onCopied()
+    }
+
     var body: some View {
         HStack(spacing: AppSpacing.sm) {
             Image(systemName: appState.deliveryNeedsCopy ? "doc.text" : "checkmark.circle.fill")
@@ -158,9 +163,17 @@ struct SuccessView: View {
                 .fixedSize(horizontal: false, vertical: true)
             if appState.deliveryNeedsCopy {
                 Button(copied ? "Copiado" : "Copiar") {
-                    NSPasteboard.general.clearContents()
-                    NSPasteboard.general.setString(appState.transcribedText, forType: .string)
-                    copied = true
+                    do {
+                        try Self.copyRecoveryText(appState.transcribedText, to: .general) {
+                            copied = true
+                            appState.deliveryNeedsCopy = false
+                            appState.completionMessage = "Texto copiado"
+                            NotificationCenter.default.post(name: .dismissOverlay, object: nil)
+                        }
+                    } catch {
+                        copied = false
+                        appState.completionMessage = error.localizedDescription
+                    }
                 }
                 .buttonStyle(.bordered)
             }

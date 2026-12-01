@@ -31,6 +31,11 @@ struct AIShortcutChatModelChoice: Identifiable, Equatable {
 @MainActor
 final class AIShortcutChatState: ObservableObject {
     @Published var turns: [AIShortcutChatTurn] = []
+    @Published private(set) var partialResponse = ""
+    @Published private(set) var regeneratingTurnID: UUID?
+    private var streamID: UUID?
+    private var bufferedText = ""
+    private var flushTask: Task<Void, Never>?
     @Published var draft = ""
     @Published var hasSession = false
     @Published var isSending = false
@@ -52,6 +57,46 @@ final class AIShortcutChatState: ObservableObject {
     var onClose: () -> Void = {}
     var onOpenSettings: () -> Void = {}
 
+    /// Show the first delta immediately. Batch the rest so that Markdown and layout
+    /// don't run once per token when the provider sends many tiny events.
+    func beginStream(replacing turnID: UUID?) -> UUID {
+        endStream()
+        let id = UUID()
+        streamID = id
+        regeneratingTurnID = turnID
+        return id
+    }
+
+    func receive(_ delta: String, for id: UUID) {
+        guard streamID == id, !delta.isEmpty else { return }
+        if partialResponse.isEmpty {
+            partialResponse = delta
+            return
+        }
+        bufferedText += delta
+        guard flushTask == nil else { return }
+        flushTask = Task { @MainActor [weak self] in
+            try? await Task.sleep(for: .milliseconds(70))
+            guard !Task.isCancelled, let self, self.streamID == id else { return }
+            self.partialResponse += self.bufferedText
+            self.bufferedText = ""
+            self.flushTask = nil
+        }
+    }
+
+    func endStream(keepPartial: Bool = false) {
+        flushTask?.cancel()
+        flushTask = nil
+        streamID = nil
+        if keepPartial {
+            partialResponse += bufferedText
+        } else {
+            partialResponse = ""
+        }
+        bufferedText = ""
+        regeneratingTurnID = nil
+    }
+
     var canSend: Bool {
         hasSession && !isSending && !canRetry && !draft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
     }
@@ -60,8 +105,10 @@ final class AIShortcutChatState: ObservableObject {
 struct AIShortcutChatView: View {
     @ObservedObject var state: AIShortcutChatState
 
+    @State private var followsLatestText = true
+
     private var hasResponse: Bool {
-        state.turns.contains { $0.role == "assistant" && !$0.text.isEmpty }
+        !state.partialResponse.isEmpty || state.turns.contains { $0.role == "assistant" && !$0.text.isEmpty }
     }
 
     private func userMessage(_ text: String) -> some View {
@@ -116,7 +163,11 @@ struct AIShortcutChatView: View {
                                     Text("IA")
                                         .font(.system(size: 11, weight: .semibold))
                                         .foregroundStyle(.secondary)
-                                    AIShortcutMarkdownView(source: turn.text)
+                                    if turn.id == state.regeneratingTurnID && !state.partialResponse.isEmpty {
+                                        AIShortcutMarkdownView(source: state.partialResponse)
+                                    } else {
+                                        AIShortcutMarkdownView(source: turn.text)
+                                    }
                                 } else {
                                     Text("Você")
                                         .font(.system(size: 11, weight: .semibold))
@@ -126,7 +177,15 @@ struct AIShortcutChatView: View {
                             }
                             .id(turn.id)
                         }
-                        if state.isSending {
+                        if !state.partialResponse.isEmpty && state.regeneratingTurnID == nil {
+                            VStack(alignment: .leading, spacing: 6) {
+                                Text(state.isSending ? "IA" : "Resposta parcial")
+                                    .font(.system(size: 11, weight: .semibold))
+                                    .foregroundStyle(.secondary)
+                                AIShortcutMarkdownView(source: state.partialResponse)
+                            }
+                        }
+                        if state.isSending && state.partialResponse.isEmpty {
                             HStack(spacing: 8) {
                                 ProgressView().controlSize(.small)
                                 Text("Processando")
@@ -158,14 +217,19 @@ struct AIShortcutChatView: View {
                         Color.clear.frame(height: 1).id("chat-bottom")
                     }
                     .padding(16)
+                    .background(ChatScrollObserver { followsLatestText = $0 })
                 }
                 .scrollContentBackground(.hidden)
                 .background(Color.clear)
                 .onChange(of: state.turns.count) { _, _ in
-                    scrollProxy.scrollTo("chat-bottom", anchor: .bottom)
+                    if followsLatestText { scrollProxy.scrollTo("chat-bottom", anchor: .bottom) }
                 }
-                .onChange(of: state.isSending) { _, _ in
-                    scrollProxy.scrollTo("chat-bottom", anchor: .bottom)
+                .onChange(of: state.partialResponse.utf8.count) { _, _ in
+                    if followsLatestText { scrollProxy.scrollTo("chat-bottom", anchor: .bottom) }
+                }
+                .onChange(of: state.isSending) { _, isSending in
+                    if isSending { followsLatestText = true }
+                    if followsLatestText { scrollProxy.scrollTo("chat-bottom", anchor: .bottom) }
                 }
             }
 
@@ -230,6 +294,35 @@ struct AIShortcutChatView: View {
             }
         }
     }
+}
+
+/// Only user-driven scrolling changes the follow preference. Growing content can
+/// temporarily move the bottom out of view while SwiftUI lays out the next delta.
+private struct ChatScrollObserver: NSViewRepresentable {
+    let onScroll: (Bool) -> Void
+
+    final class ObserverView: NSView {
+        var onScroll: ((Bool) -> Void)?
+
+        override func viewDidMoveToWindow() {
+            super.viewDidMoveToWindow()
+            NotificationCenter.default.removeObserver(self, name: NSScrollView.didLiveScrollNotification, object: nil)
+            if window != nil, let scroll = enclosingScrollView {
+                NotificationCenter.default.addObserver(self, selector: #selector(didScroll(_:)),
+                                                      name: NSScrollView.didLiveScrollNotification, object: scroll)
+            }
+        }
+
+        @objc private func didScroll(_ notification: Notification) {
+            guard let scroll = notification.object as? NSScrollView, let document = scroll.documentView else { return }
+            let visible = scroll.documentVisibleRect
+            let gap = document.isFlipped ? document.bounds.maxY - visible.maxY : visible.minY - document.bounds.minY
+            onScroll?(gap < 32)
+        }
+    }
+
+    func makeNSView(context: Context) -> ObserverView { ObserverView() }
+    func updateNSView(_ view: ObserverView, context: Context) { view.onScroll = onScroll }
 }
 
 /// Only the header participates in window movement; message selection and controls

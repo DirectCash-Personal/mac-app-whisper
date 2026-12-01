@@ -1,6 +1,7 @@
 import AppKit
 import ApplicationServices
 import Combine
+import OSLog
 import Carbon.HIToolbox
 import SwiftUI
 
@@ -16,6 +17,7 @@ private func handleAIShortcutEvent(
 /// Owns the three global shortcuts and keeps captured source text separate from generated text.
 @MainActor
 final class AIShortcutController: NSObject, NSWindowDelegate {
+    private static let timingLog = Logger(subsystem: "com.superwhisper.app", category: "AIShortcutTiming")
     private let preferences: AIShortcutPreferences
     private let settings: SettingsService
     private var enabledSubscription: AnyCancellable?
@@ -228,7 +230,7 @@ final class AIShortcutController: NSObject, NSWindowDelegate {
             chatState.turns = [AIShortcutChatTurn(role: "user", text: preparedInput.visibleText)]
             updateRegenerationModels(model: action.model, anthropic: action.anthropic)
             showPanel(title: action.title, focusResult: action.outputMode == "preview")
-            sendPendingQuestion()
+            sendPendingQuestion(preparedAPIKey: apiKey)
         } catch {
             showOpeningError(error.localizedDescription, offersSettings: false)
         }
@@ -245,6 +247,7 @@ final class AIShortcutController: NSObject, NSWindowDelegate {
         chatState.selectableModels = []
         capturedSelection = nil
         generatedText = nil
+        chatState.endStream()
         chatState.turns = []
         chatState.modelSummary = ""
         chatState.effortSummary = ""
@@ -268,11 +271,12 @@ final class AIShortcutController: NSObject, NSWindowDelegate {
         sendPendingQuestion()
     }
 
-    private func sendPendingQuestion() {
+    private func sendPendingQuestion(preparedAPIKey: String? = nil) {
         guard let currentConversation = conversation, currentConversation.transcript.awaitingReply else { return }
         executeReply(AIShortcutReplyRequest(sessionID: currentConversation.transcript.id,
                                            action: currentConversation.action,
-                                           messages: currentConversation.transcript.messages, regenerating: false))
+                                           messages: currentConversation.transcript.messages, regenerating: false),
+                     preparedAPIKey: preparedAPIKey)
     }
 
     private func regenerateLastAnswer(using choice: AIShortcutChatModelChoice) {
@@ -310,14 +314,21 @@ final class AIShortcutController: NSObject, NSWindowDelegate {
             && conversation?.transcript.canRegenerate == true
     }
 
-    private func executeReply(_ request: AIShortcutReplyRequest) {
+    private func executeReply(_ request: AIShortcutReplyRequest, preparedAPIKey: String? = nil) {
         guard executionTask == nil, replacementTask == nil, !stopped,
               conversation?.transcript.id == request.sessionID else { return }
-        guard let apiKey = runtime.credentialForAction(request.action),
+        guard let apiKey = preparedAPIKey ?? runtime.credentialForAction(request.action),
               !apiKey.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
             recordRequestFailure("Configure a chave de API em Ajustes > Atalhos de IA.",
                                  request: request, offersSettings: true)
             return
+        }
+        let streamID = chatState.beginStream(replacing: request.regenerating ? chatState.turns.last?.id : nil)
+        let previousModel = chatState.modelSummary
+        let previousEffort = chatState.effortSummary
+        if request.regenerating {
+            chatState.modelSummary = request.action.model
+            chatState.effortSummary = request.action.effort.isEmpty ? "Padrão" : request.action.effort
         }
         let firstTurn = !request.regenerating && request.messages.count == 1
         chatState.isSending = true
@@ -337,9 +348,22 @@ final class AIShortcutController: NSObject, NSWindowDelegate {
             }
             do {
                 let action = request.action
-                let reply = try await self.runtime.reply(request, apiKey)
+                let startedAt = ProcessInfo.processInfo.systemUptime
+                let provider = action.anthropic ? "Anthropic" : "OpenAI"
+                let reply = try await self.runtime.reply(request, apiKey) { [weak self] delta in
+                    guard let self, !delta.isEmpty, self.conversation?.transcript.id == request.sessionID,
+                          !Task.isCancelled else { return }
+                    if self.chatState.partialResponse.isEmpty {
+                        let delay = Int((ProcessInfo.processInfo.systemUptime - startedAt) * 1000)
+                        Self.timingLog.notice("\(provider, privacy: .public) primeiro texto em \(delay) ms")
+                    }
+                    self.chatState.receive(delta, for: streamID)
+                }
                 try Task.checkCancellation()
                 guard self.conversation?.transcript.id == request.sessionID else { return }
+                self.chatState.endStream()
+                let elapsed = Int((ProcessInfo.processInfo.systemUptime - startedAt) * 1000)
+                Self.timingLog.notice("\(provider, privacy: .public) resposta concluída em \(elapsed) ms")
                 if request.regenerating {
                     guard let lastTurn = self.chatState.turns.indices.last,
                           self.chatState.turns[lastTurn].role == "assistant",
@@ -358,15 +382,27 @@ final class AIShortcutController: NSObject, NSWindowDelegate {
                 self.generatedText = reply.text
                 let sameAsSelection = reply.text == self.capturedSelection?.text
                 self.chatState.canReplace = self.capturedSelection?.canReplace == true && !sameAsSelection
-                self.chatState.replacementUnavailableReason = sameAsSelection
-                    ? "A resposta já é igual ao texto selecionado."
-                    : "Texto de página não editável. Use Copiar."
+                if sameAsSelection {
+                    self.chatState.replacementUnavailableReason = "A resposta já é igual ao texto selecionado."
+                } else if self.capturedSelection == nil {
+                    self.chatState.replacementUnavailableReason = "Este atalho não capturou uma seleção. Use Copiar."
+                } else {
+                    self.chatState.replacementUnavailableReason = "O aplicativo não permite editar esta seleção pelo atalho. Use Copiar."
+                }
                 self.showPanel(title: action.title, focusResult: !firstTurn || action.outputMode != "replace")
                 if firstTurn && action.outputMode == "copy" { self.copyResult(nil) }
                 if firstTurn && action.outputMode == "replace" { await self.replaceResult() }
             } catch {
                 guard !Task.isCancelled, self.conversation?.transcript.id == request.sessionID else { return }
-                // Regeneration keeps the previous answer until a new reply succeeds.
+                self.chatState.endStream(keepPartial: !request.regenerating)
+                if !self.chatState.partialResponse.isEmpty {
+                    self.chatState.canReplace = false
+                    self.chatState.replacementUnavailableReason = "Tente novamente para substituir com a resposta completa."
+                }
+                if request.regenerating {
+                    self.chatState.modelSummary = previousModel
+                    self.chatState.effortSummary = previousEffort
+                }
                 var offersSettings = false
                 if case AIActionError.providerFailure(let status, _) = error {
                     offersSettings = status == 401 || status == 403
@@ -427,7 +463,10 @@ final class AIShortcutController: NSObject, NSWindowDelegate {
     private func makePanel() {
         let panel = AIShortcutResultPanel(chatFrame: NSRect(x: 0, y: 0, width: 680, height: 560))
         panel.closeAction = { [weak self] in self?.closePanel() }
-        panel.copyAction = { [weak self] in self?.copyResult(nil) }
+        panel.copyAction = { [weak self] in
+            guard let self, !self.chatState.isSending else { return }
+            self.copyResult(nil)
+        }
         panel.delegate = self
         panel.isReleasedWhenClosed = false
         panel.isFloatingPanel = true
@@ -461,9 +500,10 @@ final class AIShortcutController: NSObject, NSWindowDelegate {
     }
 
     @objc private func copyResult(_ sender: Any?) {
-        guard let generatedText else { return }
+        let partial = chatState.partialResponse
+        guard let text = partial.isEmpty ? generatedText : partial else { return }
         NSPasteboard.general.clearContents()
-        NSPasteboard.general.setString(generatedText, forType: .string)
+        NSPasteboard.general.setString(text, forType: .string)
     }
 
     @objc private func replaceResultClicked() {
@@ -528,7 +568,7 @@ struct AIShortcutPreparedInput {
 struct AIShortcutRuntime {
     var credentialForAction: (AIShortcutAction) -> String?
     var prepareInput: (AIShortcutAction) throws -> AIShortcutPreparedInput
-    var reply: (AIShortcutReplyRequest, String) async throws -> AIActionReply
+    var reply: (AIShortcutReplyRequest, String, @escaping @MainActor @Sendable (String) -> Void) async throws -> AIActionReply
     var sourceApplication: () -> NSRunningApplication? = { NSWorkspace.shared.frontmostApplication }
     var presentsWindows = true
     var registersShortcuts = true
@@ -542,10 +582,12 @@ struct AIShortcutRuntime {
                 return explicitClipboard
             }
             return AIShortcutPreparedInput(prompt: prompt, visibleText: selection?.text ?? explicitClipboard, selection: selection)
-        }, reply: { request, apiKey in
-            try await AIActionClient.reply(messages: request.messages, model: request.action.model,
-                                           effort: request.action.effort, apiKey: apiKey,
-                                           anthropic: request.action.anthropic)
+        }, reply: { request, apiKey, onDelta in
+            try await AIActionClient.streamReply(messages: request.messages, model: request.action.model,
+                                                 effort: request.action.effort, apiKey: apiKey,
+                                                 anthropic: request.action.anthropic) { delta in
+                await onDelta(delta)
+            }
         })
     }
 }
@@ -726,9 +768,115 @@ enum AISelectionError: LocalizedError {
         case .accessibility: return "Ative a Acessibilidade do SuperWhisper nos Ajustes do Sistema."
         case .emptySelection: return "A seleção de texto está indisponível neste aplicativo."
         case .selectionChanged: return "A seleção mudou. O resultado continua disponível para copiar."
-        case .pasteUnavailable: return "Não foi possível substituir. Copie o resultado."
+        case .pasteUnavailable: return "Este editor não permite substituir com segurança. Use Copiar."
         }
     }
+}
+
+struct AISelectedTextReplacementCapabilities {
+    let hasWindow: Bool
+    let isSecure: Bool
+    let hasAcceptedTextRole: Bool
+    let hasOriginalValue: Bool
+    let hasNumericSelectionRange: Bool
+    let hasTextMarkerRange: Bool
+    let hasTextMarkerContext: Bool
+    let hasEditableAncestor: Bool
+    let selectedTextIsWritable: Bool
+    let valueIsWritable: Bool
+    let isBrowserWebElement: Bool
+    var isKnownPlainWebControl = false
+    let hasChildren: Bool
+    var hasNativePasteCommand = true
+}
+
+enum AISelectedTextReplacementStrategy: Equatable {
+    case selectedText
+    case fullValue
+    case nativeRangePaste
+    case nativeMarkerPaste
+    case unavailable
+
+    static func choose(for capabilities: AISelectedTextReplacementCapabilities) -> Self {
+        guard capabilities.hasWindow, !capabilities.isSecure else { return .unavailable }
+        let hasNumericAnchor = capabilities.hasAcceptedTextRole
+            && capabilities.hasOriginalValue
+            && capabilities.hasNumericSelectionRange
+        if hasNumericAnchor, capabilities.selectedTextIsWritable,
+           !capabilities.isBrowserWebElement {
+            return .selectedText
+        }
+        if hasNumericAnchor, capabilities.valueIsWritable, !capabilities.hasChildren,
+           !capabilities.isBrowserWebElement || capabilities.isKnownPlainWebControl {
+            return .fullValue
+        }
+        if capabilities.hasTextMarkerRange, capabilities.hasTextMarkerContext,
+           capabilities.hasEditableAncestor, capabilities.hasNativePasteCommand {
+            return .nativeMarkerPaste
+        }
+        if hasNumericAnchor, capabilities.hasNativePasteCommand {
+            return .nativeRangePaste
+        }
+        return .unavailable
+    }
+}
+
+enum AISelectedTextMarkerIdentity {
+    static func matches(_ first: CFTypeRef, _ second: CFTypeRef) -> Bool {
+        guard CFGetTypeID(first) == AXTextMarkerRangeGetTypeID(),
+              CFGetTypeID(second) == AXTextMarkerRangeGetTypeID() else { return false }
+        let firstRange = first as! AXTextMarkerRange
+        let secondRange = second as! AXTextMarkerRange
+        return markerBytes(AXTextMarkerRangeCopyStartMarker(firstRange))
+            == markerBytes(AXTextMarkerRangeCopyStartMarker(secondRange))
+            && markerBytes(AXTextMarkerRangeCopyEndMarker(firstRange))
+            == markerBytes(AXTextMarkerRangeCopyEndMarker(secondRange))
+    }
+
+    static func isCollapsed(atBoundaryOf captured: CFTypeRef, current: CFTypeRef) -> Bool {
+        guard CFGetTypeID(captured) == AXTextMarkerRangeGetTypeID(),
+              CFGetTypeID(current) == AXTextMarkerRangeGetTypeID() else { return false }
+        let capturedRange = captured as! AXTextMarkerRange
+        let currentRange = current as! AXTextMarkerRange
+        let currentStart = markerBytes(AXTextMarkerRangeCopyStartMarker(currentRange))
+        let currentEnd = markerBytes(AXTextMarkerRangeCopyEndMarker(currentRange))
+        guard currentStart == currentEnd else { return false }
+        return currentStart == markerBytes(AXTextMarkerRangeCopyStartMarker(capturedRange))
+            || currentStart == markerBytes(AXTextMarkerRangeCopyEndMarker(capturedRange))
+    }
+
+    private static func markerBytes(_ marker: AXTextMarker) -> Data {
+        Data(bytes: AXTextMarkerGetBytePtr(marker), count: AXTextMarkerGetLength(marker))
+    }
+}
+
+enum AISelectedTextSelectionRestoreDecision: Equatable {
+    case alreadySelected
+    case restore
+    case reject
+
+    static func choose(captured: CFRange, current: CFRange, selectedTextIsEmpty: Bool) -> Self {
+        if captured.location == current.location, captured.length == current.length,
+           !selectedTextIsEmpty {
+            return .alreadySelected
+        }
+        let (capturedEnd, overflow) = captured.location.addingReportingOverflow(captured.length)
+        guard !overflow else { return .reject }
+        if selectedTextIsEmpty, current.length == 0,
+           current.location == captured.location || current.location == capturedEnd {
+            return .restore
+        }
+        return .reject
+    }
+}
+
+struct AISelectedTextMarkerContext: Equatable {
+    let prefix: String
+    let selection: String
+    let suffix: String
+
+    var originalText: String { prefix + selection + suffix }
+    func replacingSelection(with replacement: String) -> String { prefix + replacement + suffix }
 }
 
 @MainActor
@@ -741,6 +889,8 @@ struct AISelectedText: AIShortcutTextDestination {
     let focusedAtCapture: AXUIElement
     let window: CFTypeRef?
     let originalValue: String?
+    let editableAncestor: AXUIElement?
+    let markerContext: AISelectedTextMarkerContext?
 
     static func attribute(_ name: String, of element: AXUIElement) -> CFTypeRef? {
         var result: CFTypeRef?
@@ -788,6 +938,42 @@ struct AISelectedText: AIShortcutTextDestination {
         return AIShortcutPrompt.selection(in: entireValue, range: selectedRange)
     }
 
+    private static func editableAncestor(of element: AXUIElement) -> AXUIElement? {
+        guard let ancestor = attribute(kAXEditableAncestorAttribute as String, of: element),
+              CFGetTypeID(ancestor) == AXUIElementGetTypeID() else { return nil }
+        return (ancestor as! AXUIElement)
+    }
+
+    private static func markerContext(in element: AXUIElement, markerRange: CFTypeRef,
+                                      selectedText: String) -> AISelectedTextMarkerContext? {
+        guard CFGetTypeID(markerRange) == AXTextMarkerRangeGetTypeID(),
+              let start = attribute(kAXStartTextMarkerAttribute as String, of: element),
+              CFGetTypeID(start) == AXTextMarkerGetTypeID(),
+              let end = attribute(kAXEndTextMarkerAttribute as String, of: element),
+              CFGetTypeID(end) == AXTextMarkerGetTypeID() else { return nil }
+        let selectionRange = markerRange as! AXTextMarkerRange
+        let prefixRange = AXTextMarkerRangeCreate(nil, start as! AXTextMarker,
+                                                   AXTextMarkerRangeCopyStartMarker(selectionRange))
+        let suffixRange = AXTextMarkerRangeCreate(nil, AXTextMarkerRangeCopyEndMarker(selectionRange),
+                                                   end as! AXTextMarker)
+        guard let prefix = parameterizedAttribute(kAXStringForTextMarkerRangeParameterizedAttribute as String,
+                                                  parameter: prefixRange, of: element) as? String,
+              let suffix = parameterizedAttribute(kAXStringForTextMarkerRangeParameterizedAttribute as String,
+                                                  parameter: suffixRange, of: element) as? String,
+              accessibleText(in: element) == prefix + selectedText + suffix else { return nil }
+        return AISelectedTextMarkerContext(prefix: prefix, selection: selectedText, suffix: suffix)
+    }
+
+    private static func accessibleText(in element: AXUIElement) -> String? {
+        guard let start = attribute(kAXStartTextMarkerAttribute as String, of: element),
+              CFGetTypeID(start) == AXTextMarkerGetTypeID(),
+              let end = attribute(kAXEndTextMarkerAttribute as String, of: element),
+              CFGetTypeID(end) == AXTextMarkerGetTypeID() else { return nil }
+        let range = AXTextMarkerRangeCreate(nil, start as! AXTextMarker, end as! AXTextMarker)
+        return parameterizedAttribute(kAXStringForTextMarkerRangeParameterizedAttribute as String,
+                                      parameter: range, of: element) as? String
+    }
+
     static func capture() throws -> AISelectedText {
         guard AXIsProcessTrusted() else { throw AISelectionError.accessibility }
         guard let application = NSWorkspace.shared.frontmostApplication,
@@ -809,12 +995,23 @@ struct AISelectedText: AIShortcutTextDestination {
             guard let selectedText = selectedText(in: source),
                   !selectedText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { continue }
             let range = attribute(kAXSelectedTextRangeAttribute, of: source)
+            let originalValue = attribute(kAXValueAttribute, of: source) as? String
+            let markerRange = attribute(kAXSelectedTextMarkerRangeAttribute as String, of: source)
+            let editableAncestor = editableAncestor(of: source)
+            let hasNumericAnchor = originalValue != nil
+                && range.map { CFGetTypeID($0) == AXValueGetTypeID() } == true
             return AISelectedText(text: selectedText, application: application, element: source,
                                   selectionRange: range,
-                                  textMarkerRange: attribute("AXSelectedTextMarkerRange", of: source),
+                                  textMarkerRange: markerRange,
                                   focusedAtCapture: focusedElement,
                                   window: attribute(kAXWindowAttribute, of: source),
-                                  originalValue: range == nil ? nil : attribute(kAXValueAttribute, of: source) as? String)
+                                  originalValue: originalValue,
+                                  editableAncestor: editableAncestor,
+                                  markerContext: !hasNumericAnchor ? markerRange.flatMap {
+                                      guard let editableAncestor else { return nil }
+                                      return markerContext(in: editableAncestor, markerRange: $0,
+                                                           selectedText: selectedText)
+                                  } : nil)
         }
         throw AISelectionError.emptySelection
     }
@@ -825,13 +1022,149 @@ struct AISelectedText: AIShortcutTextDestination {
             && writable.boolValue
     }
 
+    private static func isWebContent(_ element: AXUIElement) -> Bool {
+        var candidate: AXUIElement? = element
+        for _ in 0..<24 {
+            guard let current = candidate else { return false }
+            if attribute(kAXRoleAttribute, of: current) as? String == "AXWebArea" { return true }
+            guard let parent = attribute(kAXParentAttribute, of: current),
+                  CFGetTypeID(parent) == AXUIElementGetTypeID() else { return false }
+            candidate = (parent as! AXUIElement)
+        }
+        return false
+    }
+
+    private static func isKnownPlainWebControl(_ element: AXUIElement) -> Bool {
+        guard let htmlTag = attribute("AXHTMLTag", of: element) as? String else { return false }
+        return ["input", "textarea"].contains(htmlTag.lowercased())
+    }
+
+    private func replacementStrategy(for element: AXUIElement) -> AISelectedTextReplacementStrategy {
+        let role = Self.attribute(kAXRoleAttribute, of: element) as? String
+        let children = Self.attribute(kAXChildrenAttribute, of: element) as? [AXUIElement]
+        var capabilities = AISelectedTextReplacementCapabilities(
+            hasWindow: window != nil,
+            isSecure: Self.isSecure(element),
+            hasAcceptedTextRole: [kAXTextAreaRole, kAXTextFieldRole, kAXComboBoxRole].contains(role),
+            hasOriginalValue: originalValue != nil,
+            hasNumericSelectionRange: selectionRange.map { CFGetTypeID($0) == AXValueGetTypeID() } == true,
+            hasTextMarkerRange: textMarkerRange.map { CFGetTypeID($0) == AXTextMarkerRangeGetTypeID() } == true,
+            hasTextMarkerContext: markerContext != nil,
+            hasEditableAncestor: editableAncestor != nil,
+            selectedTextIsWritable: Self.isWritable(kAXSelectedTextAttribute, of: element),
+            valueIsWritable: Self.isWritable(kAXValueAttribute, of: element),
+            isBrowserWebElement: Self.isWebContent(element),
+            isKnownPlainWebControl: Self.isKnownPlainWebControl(element),
+            // Unknown children are not proof that replacing the entire value is safe.
+            hasChildren: children?.isEmpty != true,
+            hasNativePasteCommand: false
+        )
+        let directStrategy = AISelectedTextReplacementStrategy.choose(for: capabilities)
+        if directStrategy != .unavailable { return directStrategy }
+        capabilities.hasNativePasteCommand = nativePasteMenuItem() != nil
+        return AISelectedTextReplacementStrategy.choose(for: capabilities)
+    }
+
     var canReplace: Bool {
-        guard let element, originalValue != nil, selectionRange != nil, window != nil,
-              let role = Self.attribute(kAXRoleAttribute, of: element) as? String,
-              [kAXTextAreaRole, kAXTextFieldRole, kAXComboBoxRole].contains(role),
-              Self.attribute(kAXSubroleAttribute, of: element) as? String != kAXSecureTextFieldSubrole else { return false }
-        return Self.isWritable(kAXSelectedTextAttribute, of: element)
-            || (originalValue != nil && Self.isWritable(kAXValueAttribute, of: element))
+        guard let element else { return false }
+        return replacementStrategy(for: element) != .unavailable
+    }
+
+    private func validateStableTargetForSelectionRestore(_ element: AXUIElement) throws {
+        guard NSWorkspace.shared.frontmostApplication?.processIdentifier == application.processIdentifier,
+              let focused = Self.focusedElement(), CFEqual(focusedAtCapture, focused),
+              !Self.isSecure(focused), !Self.isSecure(element),
+              let window, let currentWindow = Self.attribute(kAXWindowAttribute, of: element),
+              CFEqual(window, currentWindow) else { throw AISelectionError.selectionChanged }
+        if let originalValue {
+            guard Self.attribute(kAXValueAttribute, of: element) as? String == originalValue else {
+                throw AISelectionError.selectionChanged
+            }
+        }
+        if let markerContext {
+            guard let editableAncestor,
+                  Self.accessibleText(in: editableAncestor) == markerContext.originalText else {
+                throw AISelectionError.selectionChanged
+            }
+        }
+        if let editableAncestor {
+            guard let currentEditableAncestor = Self.editableAncestor(of: element),
+                  CFEqual(editableAncestor, currentEditableAncestor) else {
+                throw AISelectionError.selectionChanged
+            }
+        }
+    }
+
+    private func restoreSelectionIfCollapsed(in element: AXUIElement) async throws {
+        try validateStableTargetForSelectionRestore(element)
+        let selectionIsEmpty = Self.selectedText(in: element)?.isEmpty != false
+        if let selectionRange, CFGetTypeID(selectionRange) == AXValueGetTypeID() {
+            guard let currentRange = Self.attribute(kAXSelectedTextRangeAttribute, of: element),
+                  CFGetTypeID(currentRange) == AXValueGetTypeID() else {
+                throw AISelectionError.selectionChanged
+            }
+            var captured = CFRange()
+            var current = CFRange()
+            guard AXValueGetValue(selectionRange as! AXValue, .cfRange, &captured),
+                  AXValueGetValue(currentRange as! AXValue, .cfRange, &current) else {
+                throw AISelectionError.selectionChanged
+            }
+            switch AISelectedTextSelectionRestoreDecision.choose(
+                captured: captured, current: current, selectedTextIsEmpty: selectionIsEmpty
+            ) {
+            case .alreadySelected:
+                guard Self.selectedText(in: element) == text else { throw AISelectionError.selectionChanged }
+                return
+            case .restore:
+                guard Self.isWritable(kAXSelectedTextRangeAttribute, of: element),
+                      AXUIElementSetAttributeValue(element, kAXSelectedTextRangeAttribute as CFString,
+                                                   selectionRange) == .success,
+                      try await waitForRestoredSelection(in: element) else {
+                    throw AISelectionError.selectionChanged
+                }
+                return
+            case .reject:
+                throw AISelectionError.selectionChanged
+            }
+        }
+        if let textMarkerRange, CFGetTypeID(textMarkerRange) == AXTextMarkerRangeGetTypeID() {
+            guard let currentRange = Self.attribute(kAXSelectedTextMarkerRangeAttribute as String, of: element) else {
+                throw AISelectionError.selectionChanged
+            }
+            if AISelectedTextMarkerIdentity.matches(textMarkerRange, currentRange) {
+                guard Self.selectedText(in: element) == text else { throw AISelectionError.selectionChanged }
+                return
+            }
+            guard selectionIsEmpty,
+                  AISelectedTextMarkerIdentity.isCollapsed(atBoundaryOf: textMarkerRange, current: currentRange),
+                  Self.isWritable(kAXSelectedTextMarkerRangeAttribute as String, of: element),
+                  AXUIElementSetAttributeValue(element, kAXSelectedTextMarkerRangeAttribute as CFString,
+                                               textMarkerRange) == .success,
+                  try await waitForRestoredSelection(in: element) else {
+                throw AISelectionError.selectionChanged
+            }
+            return
+        }
+        throw AISelectionError.selectionChanged
+    }
+
+    private func waitForRestoredSelection(in element: AXUIElement) async throws -> Bool {
+        for attempt in 0...8 {
+            try Task.checkCancellation()
+            let numericRangeMatches = selectionRange.flatMap { captured in
+                Self.attribute(kAXSelectedTextRangeAttribute, of: element).map {
+                    Self.numericSelectionRangesMatch(captured, $0)
+                }
+            } == true
+            let markerRangeMatches = textMarkerRange.flatMap { captured in
+                Self.attribute(kAXSelectedTextMarkerRangeAttribute as String, of: element).map {
+                    AISelectedTextMarkerIdentity.matches(captured, $0)
+                }
+            } == true
+            if (numericRangeMatches || markerRangeMatches), Self.selectedText(in: element) == text { return true }
+            if attempt < 8 { try await Task.sleep(nanoseconds: 25_000_000) }
+        }
+        return false
     }
 
     func restoreFocus() async throws {
@@ -847,16 +1180,32 @@ struct AISelectedText: AIShortcutTextDestination {
             try await Task.sleep(nanoseconds: 20_000_000)
         }
         // Re-focusing an already focused Chrome field can reset a partial selection.
-        if let focused = Self.focusedElement(), CFEqual(focusedAtCapture, focused) { return }
+        if let focused = Self.focusedElement(), CFEqual(focusedAtCapture, focused) {
+            try await restoreSelectionIfCollapsed(in: element)
+            return
+        }
         guard NSWorkspace.shared.frontmostApplication?.processIdentifier == application.processIdentifier,
               let activeWindow = Self.attribute(kAXFocusedWindowAttribute, of: AXUIElementCreateApplication(application.processIdentifier)),
               CFEqual(window, activeWindow) else { throw AISelectionError.selectionChanged }
         AXUIElementSetAttributeValue(focusedAtCapture, kAXFocusedAttribute as CFString, kCFBooleanTrue)
         for _ in 0..<12 {
-            if let focused = Self.focusedElement(), CFEqual(focused, focusedAtCapture) { return }
+            if let focused = Self.focusedElement(), CFEqual(focused, focusedAtCapture) {
+                try await restoreSelectionIfCollapsed(in: element)
+                return
+            }
             try await Task.sleep(nanoseconds: 25_000_000)
         }
         throw AISelectionError.selectionChanged
+    }
+
+    private static func numericSelectionRangesMatch(_ first: CFTypeRef, _ second: CFTypeRef) -> Bool {
+        guard CFGetTypeID(first) == AXValueGetTypeID(), CFGetTypeID(second) == AXValueGetTypeID() else { return false }
+        var firstRange = CFRange()
+        var secondRange = CFRange()
+        return AXValueGetValue(first as! AXValue, .cfRange, &firstRange)
+            && AXValueGetValue(second as! AXValue, .cfRange, &secondRange)
+            && firstRange.location == secondRange.location
+            && firstRange.length == secondRange.length
     }
 
     private func validateTarget(_ element: AXUIElement) throws {
@@ -864,52 +1213,109 @@ struct AISelectedText: AIShortcutTextDestination {
               let focused = Self.focusedElement(), CFEqual(focusedAtCapture, focused),
               !Self.isSecure(focused), !Self.isSecure(element),
               let window, let currentWindow = Self.attribute(kAXWindowAttribute, of: element), CFEqual(window, currentWindow),
-              let currentRange = Self.attribute(kAXSelectedTextRangeAttribute, of: element),
-              let selectionRange, CFEqual(selectionRange, currentRange),
-              Self.selectedText(in: element) == text,
-              Self.attribute(kAXValueAttribute, of: element) as? String == originalValue else {
+              Self.selectedText(in: element) == text else {
             throw AISelectionError.selectionChanged
+        }
+        if let selectionRange {
+            guard let currentRange = Self.attribute(kAXSelectedTextRangeAttribute, of: element),
+                  Self.numericSelectionRangesMatch(selectionRange, currentRange) else {
+                throw AISelectionError.selectionChanged
+            }
+        }
+        if let originalValue {
+            guard Self.attribute(kAXValueAttribute, of: element) as? String == originalValue else {
+                throw AISelectionError.selectionChanged
+            }
+        }
+        if let markerContext {
+            guard let textMarkerRange, let editableAncestor,
+                  let currentMarkerRange = Self.attribute(kAXSelectedTextMarkerRangeAttribute as String, of: element),
+                  AISelectedTextMarkerIdentity.matches(textMarkerRange, currentMarkerRange),
+                  Self.markerContext(in: editableAncestor, markerRange: currentMarkerRange,
+                                     selectedText: text) == markerContext else {
+                throw AISelectionError.selectionChanged
+            }
+        }
+        if let editableAncestor {
+            guard let currentEditableAncestor = Self.editableAncestor(of: element),
+                  CFEqual(editableAncestor, currentEditableAncestor) else {
+                throw AISelectionError.selectionChanged
+            }
         }
     }
 
     func replace(with replacement: String) async throws {
         guard AXIsProcessTrusted() else { throw AISelectionError.accessibility }
-        guard canReplace, let element, let originalValue, let selectionRange,
-              CFGetTypeID(selectionRange) == AXValueGetTypeID() else { throw AISelectionError.pasteUnavailable }
+        guard let element else { throw AISelectionError.pasteUnavailable }
+        let strategy = replacementStrategy(for: element)
+        guard strategy != .unavailable else { throw AISelectionError.pasteUnavailable }
         try validateTarget(element)
-        var range = CFRange()
-        guard AXValueGetValue(selectionRange as! AXValue, .cfRange, &range),
-              let expected = AIShortcutPrompt.replacingSelection(in: originalValue, range: range,
-                                                                 selectedText: text, replacement: replacement)
-        else { throw AISelectionError.selectionChanged }
-        if expected == originalValue { return }
 
-        // Chrome web controls can report a successful AXSelectedText write without
-        // changing the DOM. Use an idempotent full-value write for plain controls and
-        // the editor's native range paste for rich content; issue just one edit.
-        let chromeWebField = application.bundleIdentifier == "com.google.Chrome"
-            && Self.attribute("ChromeAXNodeId", of: element) != nil
-        if !chromeWebField, Self.isWritable(kAXSelectedTextAttribute, of: element),
-           AXUIElementSetAttributeValue(element, kAXSelectedTextAttribute as CFString, replacement as CFString) == .success {
+        switch strategy {
+        case .selectedText:
+            guard let originalValue, let expected = expectedValue(afterReplacingWith: replacement),
+                  expected != originalValue else {
+                throw AISelectionError.selectionChanged
+            }
+            guard AXUIElementSetAttributeValue(element, kAXSelectedTextAttribute as CFString,
+                                               replacement as CFString) == .success else {
+                throw AISelectionError.pasteUnavailable
+            }
             guard try await Self.waitForEdit(element, original: originalValue, expected: expected)
             else { throw AISelectionError.pasteUnavailable }
-            return
-        }
-        try validateTarget(element)
-        let children = Self.attribute(kAXChildrenAttribute, of: element) as? [AXUIElement]
-        if children?.isEmpty == true && Self.isWritable(kAXValueAttribute, of: element) {
-            guard AXUIElementSetAttributeValue(element, kAXValueAttribute as CFString, expected as CFString) == .success,
-                  try await Self.waitForEdit(element, original: originalValue, expected: expected)
+        case .fullValue:
+            guard let originalValue, let expected = expectedValue(afterReplacingWith: replacement),
+                  expected != originalValue else {
+                throw AISelectionError.selectionChanged
+            }
+            guard AXUIElementSetAttributeValue(element, kAXValueAttribute as CFString,
+                                               expected as CFString) == .success else {
+                throw AISelectionError.pasteUnavailable
+            }
+            guard try await Self.waitForEdit(element, original: originalValue, expected: expected)
             else { throw AISelectionError.pasteUnavailable }
-            return
+        case .nativeRangePaste:
+            guard let originalValue, let expected = expectedValue(afterReplacingWith: replacement),
+                  expected != originalValue else { throw AISelectionError.selectionChanged }
+            try await nativePaste(replacement, into: element) {
+                guard try await Self.waitForEdit(element, original: originalValue, expected: expected)
+                else { throw AISelectionError.pasteUnavailable }
+            }
+        case .nativeMarkerPaste:
+            guard let markerContext, let editableAncestor else { throw AISelectionError.pasteUnavailable }
+            let expected = markerContext.replacingSelection(with: replacement)
+            guard expected != markerContext.originalText else { return }
+            try await nativePaste(replacement, into: element) {
+                guard try await Self.waitForMarkerEdit(editableAncestor, original: markerContext.originalText,
+                                                       expected: expected) else {
+                    throw AISelectionError.pasteUnavailable
+                }
+            }
+        case .unavailable:
+            throw AISelectionError.pasteUnavailable
         }
+    }
+
+    private func expectedValue(afterReplacingWith replacement: String) -> String? {
+        guard let originalValue, let selectionRange,
+              CFGetTypeID(selectionRange) == AXValueGetTypeID() else { return nil }
+        var range = CFRange()
+        guard AXValueGetValue(selectionRange as! AXValue, .cfRange, &range) else { return nil }
+        return AIShortcutPrompt.replacingSelection(in: originalValue, range: range,
+                                                   selectedText: text, replacement: replacement)
+    }
+
+    private func nativePaste(_ replacement: String, into element: AXUIElement,
+                             waitForConfirmation: () async throws -> Void) async throws {
         guard let paste = nativePasteMenuItem() else { throw AISelectionError.pasteUnavailable }
         try await AIShortcutPasteboard.withReplacement(replacement) {
             try Task.checkCancellation()
             try validateTarget(element)
-            guard AXUIElementPerformAction(paste, kAXPressAction as CFString) == .success,
-                  try await Self.waitForEdit(element, original: originalValue, expected: expected)
-            else { throw AISelectionError.pasteUnavailable }
+            guard Self.attribute(kAXEnabledAttribute, of: paste) as? Bool != false,
+                  AXUIElementPerformAction(paste, kAXPressAction as CFString) == .success else {
+                throw AISelectionError.pasteUnavailable
+            }
+            try await waitForConfirmation()
         }
     }
 
@@ -939,6 +1345,18 @@ struct AISelectedText: AIShortcutTextDestination {
             let current = attribute(kAXValueAttribute, of: element) as? String
             if current == expected { return true }
             guard current == original else { throw AISelectionError.selectionChanged }
+            if attempt < 12 { try await Task.sleep(nanoseconds: 40_000_000) }
+        }
+        return false
+    }
+
+    private static func waitForMarkerEdit(_ element: AXUIElement, original: String,
+                                          expected: String) async throws -> Bool {
+        for attempt in 0...12 {
+            try Task.checkCancellation()
+            let current = accessibleText(in: element)
+            if current == expected { return true }
+            if let current, current != original { throw AISelectionError.selectionChanged }
             if attempt < 12 { try await Task.sleep(nanoseconds: 40_000_000) }
         }
         return false
