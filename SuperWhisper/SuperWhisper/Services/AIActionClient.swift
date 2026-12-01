@@ -266,13 +266,20 @@ enum AIActionClient {
         private var lineBuffer = Data()
         private var eventName: String?
         private var dataLines: [String] = []
+        private var previousByteWasCarriageReturn = false
 
         mutating func append(_ byte: UInt8) throws -> [ServerSentEvent] {
-            guard byte == 0x0A else {
-                lineBuffer.append(byte)
-                return []
+            if previousByteWasCarriageReturn {
+                previousByteWasCarriageReturn = false
+                if byte == 0x0A { return [] }
             }
-            return try consumeBufferedLine()
+            if byte == 0x0D {
+                previousByteWasCarriageReturn = true
+                return try consumeBufferedLine()
+            }
+            if byte == 0x0A { return try consumeBufferedLine() }
+            lineBuffer.append(byte)
+            return []
         }
 
         mutating func finish() throws -> [ServerSentEvent] {
@@ -386,6 +393,16 @@ enum AIActionClient {
                 }
                 modelID = message["model"] as? String
                 effort = (message["output_config"] as? [String: Any])?["effort"] as? String
+            case "content_block_start":
+                guard let contentBlock = payload["content_block"] as? [String: Any],
+                      let contentType = contentBlock["type"] as? String else {
+                    throw AIActionError.invalidResponse
+                }
+                guard contentType == "text" else { return nil }
+                guard let text = contentBlock["text"] as? String else { throw AIActionError.invalidResponse }
+                guard !text.isEmpty else { return nil }
+                streamedText.append(text)
+                return text
             case "content_block_delta":
                 guard let delta = payload["delta"] as? [String: Any],
                       let deltaType = delta["type"] as? String else {

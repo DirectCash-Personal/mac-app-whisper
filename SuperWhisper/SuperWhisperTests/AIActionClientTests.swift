@@ -367,6 +367,9 @@ final class AIActionClientTests: XCTestCase {
         event: message_start
         data: {"type":"message_start","message":{"model":"claude-opus-5-5","output_config":{"effort":"max"}}}
 
+        event: content_block_start
+        data: {"type":"content_block_start","content_block":{"type":"text","text":"Linha 0\\n"}}
+
         event: content_block_delta
         data: {"type":"content_block_delta","delta":{"type":"thinking_delta","thinking":"privado"}}
 
@@ -391,9 +394,26 @@ final class AIActionClientTests: XCTestCase {
             effort: "max", apiKey: "fixture-key", anthropic: true,
             session: streamingSession()) { deltaRecorder.append($0) }
 
-        XCTAssertEqual(deltaRecorder.snapshot.deltas, ["Linha 1\n", "Linha 2"])
-        XCTAssertEqual(reply, AIActionReply(text: "Linha 1\nLinha 2",
+        XCTAssertEqual(deltaRecorder.snapshot.deltas, ["Linha 0\n", "Linha 1\n", "Linha 2"])
+        XCTAssertEqual(reply, AIActionReply(text: "Linha 0\nLinha 1\nLinha 2",
                                             modelID: "claude-opus-5-5", effort: "max"))
+    }
+
+    func testStreamingAcceptsCarriageReturnOnlySSEFraming() async throws {
+        AIActionStreamingURLProtocol.responseChunks = [Data(
+            ("data: {\"type\":\"response.output_text.delta\",\"delta\":\"Olá\"}\r\r"
+             + "data: {\"type\":\"response.completed\",\"response\":{\"status\":\"completed\","
+             + "\"output\":[{\"type\":\"message\",\"content\":[{\"type\":\"output_text\","
+             + "\"text\":\"Olá\"}]}]}}\r\r").utf8)]
+        let deltaRecorder = StreamingDeltaRecorder()
+
+        let reply = try await AIActionClient.streamReply(
+            messages: [AIChatMessage(role: .user, text: "Explique")], model: "gpt-6.2-sol",
+            effort: "", apiKey: "fixture-key", anthropic: false,
+            session: streamingSession()) { deltaRecorder.append($0) }
+
+        XCTAssertEqual(deltaRecorder.snapshot.deltas, ["Olá"])
+        XCTAssertEqual(reply.text, "Olá")
     }
 
     func testStreamingRejectsIncompleteTerminalResponseAfterDeliveringAvailableDelta() async throws {

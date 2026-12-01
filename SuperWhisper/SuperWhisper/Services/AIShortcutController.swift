@@ -382,9 +382,13 @@ final class AIShortcutController: NSObject, NSWindowDelegate {
                 self.generatedText = reply.text
                 let sameAsSelection = reply.text == self.capturedSelection?.text
                 self.chatState.canReplace = self.capturedSelection?.canReplace == true && !sameAsSelection
-                self.chatState.replacementUnavailableReason = sameAsSelection
-                    ? "A resposta já é igual ao texto selecionado."
-                    : "Texto de página não editável. Use Copiar."
+                if sameAsSelection {
+                    self.chatState.replacementUnavailableReason = "A resposta já é igual ao texto selecionado."
+                } else if self.capturedSelection == nil {
+                    self.chatState.replacementUnavailableReason = "Este atalho não capturou uma seleção. Use Copiar."
+                } else {
+                    self.chatState.replacementUnavailableReason = "O aplicativo não permite editar esta seleção pelo atalho. Use Copiar."
+                }
                 self.showPanel(title: action.title, focusResult: !firstTurn || action.outputMode != "replace")
                 if firstTurn && action.outputMode == "copy" { self.copyResult(nil) }
                 if firstTurn && action.outputMode == "replace" { await self.replaceResult() }
@@ -781,6 +785,7 @@ struct AISelectedTextReplacementCapabilities {
     let selectedTextIsWritable: Bool
     let valueIsWritable: Bool
     let isBrowserWebElement: Bool
+    var isKnownPlainWebControl = false
     let hasChildren: Bool
     var hasNativePasteCommand = true
 }
@@ -801,7 +806,8 @@ enum AISelectedTextReplacementStrategy: Equatable {
            !capabilities.isBrowserWebElement {
             return .selectedText
         }
-        if hasNumericAnchor, capabilities.valueIsWritable, !capabilities.hasChildren {
+        if hasNumericAnchor, capabilities.valueIsWritable, !capabilities.hasChildren,
+           !capabilities.isBrowserWebElement || capabilities.isKnownPlainWebControl {
             return .fullValue
         }
         if capabilities.hasTextMarkerRange, capabilities.hasTextMarkerContext,
@@ -1028,6 +1034,11 @@ struct AISelectedText: AIShortcutTextDestination {
         return false
     }
 
+    private static func isKnownPlainWebControl(_ element: AXUIElement) -> Bool {
+        guard let htmlTag = attribute("AXHTMLTag", of: element) as? String else { return false }
+        return ["input", "textarea"].contains(htmlTag.lowercased())
+    }
+
     private func replacementStrategy(for element: AXUIElement) -> AISelectedTextReplacementStrategy {
         let role = Self.attribute(kAXRoleAttribute, of: element) as? String
         let children = Self.attribute(kAXChildrenAttribute, of: element) as? [AXUIElement]
@@ -1043,7 +1054,9 @@ struct AISelectedText: AIShortcutTextDestination {
             selectedTextIsWritable: Self.isWritable(kAXSelectedTextAttribute, of: element),
             valueIsWritable: Self.isWritable(kAXValueAttribute, of: element),
             isBrowserWebElement: Self.isWebContent(element),
-            hasChildren: children?.isEmpty == false,
+            isKnownPlainWebControl: Self.isKnownPlainWebControl(element),
+            // Unknown children are not proof that replacing the entire value is safe.
+            hasChildren: children?.isEmpty != true,
             hasNativePasteCommand: false
         )
         let directStrategy = AISelectedTextReplacementStrategy.choose(for: capabilities)
@@ -1214,15 +1227,10 @@ struct AISelectedText: AIShortcutTextDestination {
                 throw AISelectionError.selectionChanged
             }
         }
-        if let textMarkerRange {
-            guard let currentMarkerRange = Self.attribute(kAXSelectedTextMarkerRangeAttribute as String, of: element),
-                  AISelectedTextMarkerIdentity.matches(textMarkerRange, currentMarkerRange) else {
-                throw AISelectionError.selectionChanged
-            }
-        }
         if let markerContext {
-            guard let editableAncestor,
+            guard let textMarkerRange, let editableAncestor,
                   let currentMarkerRange = Self.attribute(kAXSelectedTextMarkerRangeAttribute as String, of: element),
+                  AISelectedTextMarkerIdentity.matches(textMarkerRange, currentMarkerRange),
                   Self.markerContext(in: editableAncestor, markerRange: currentMarkerRange,
                                      selectedText: text) == markerContext else {
                 throw AISelectionError.selectionChanged
@@ -1246,19 +1254,23 @@ struct AISelectedText: AIShortcutTextDestination {
         switch strategy {
         case .selectedText:
             guard let originalValue, let expected = expectedValue(afterReplacingWith: replacement),
-                  expected != originalValue,
-                  AXUIElementSetAttributeValue(element, kAXSelectedTextAttribute as CFString,
-                                               replacement as CFString) == .success else {
+                  expected != originalValue else {
                 throw AISelectionError.selectionChanged
+            }
+            guard AXUIElementSetAttributeValue(element, kAXSelectedTextAttribute as CFString,
+                                               replacement as CFString) == .success else {
+                throw AISelectionError.pasteUnavailable
             }
             guard try await Self.waitForEdit(element, original: originalValue, expected: expected)
             else { throw AISelectionError.pasteUnavailable }
         case .fullValue:
             guard let originalValue, let expected = expectedValue(afterReplacingWith: replacement),
-                  expected != originalValue,
-                  AXUIElementSetAttributeValue(element, kAXValueAttribute as CFString,
-                                               expected as CFString) == .success else {
+                  expected != originalValue else {
                 throw AISelectionError.selectionChanged
+            }
+            guard AXUIElementSetAttributeValue(element, kAXValueAttribute as CFString,
+                                               expected as CFString) == .success else {
+                throw AISelectionError.pasteUnavailable
             }
             guard try await Self.waitForEdit(element, original: originalValue, expected: expected)
             else { throw AISelectionError.pasteUnavailable }

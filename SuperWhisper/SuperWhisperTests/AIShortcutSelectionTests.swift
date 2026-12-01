@@ -73,10 +73,31 @@ final class AIShortcutSelectionTests: XCTestCase {
             selectedTextIsWritable: true,
             valueIsWritable: true,
             isBrowserWebElement: true,
+            isKnownPlainWebControl: true,
             hasChildren: false
         )
 
         XCTAssertEqual(AISelectedTextReplacementStrategy.choose(for: capabilities), .fullValue)
+    }
+
+    func testRichWebControlNeverUsesFullValueEvenWhenAccessibilityReportsNoChildren() {
+        let capabilities = AISelectedTextReplacementCapabilities(
+            hasWindow: true,
+            isSecure: false,
+            hasAcceptedTextRole: true,
+            hasOriginalValue: true,
+            hasNumericSelectionRange: true,
+            hasTextMarkerRange: true,
+            hasTextMarkerContext: false,
+            hasEditableAncestor: true,
+            selectedTextIsWritable: true,
+            valueIsWritable: true,
+            isBrowserWebElement: true,
+            isKnownPlainWebControl: false,
+            hasChildren: false
+        )
+
+        XCTAssertEqual(AISelectedTextReplacementStrategy.choose(for: capabilities), .nativeRangePaste)
     }
 
     func testNativeTextControlUsesSelectedTextSetter() {
