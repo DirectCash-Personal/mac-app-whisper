@@ -28,6 +28,31 @@ final class AIShortcutRecoveryTests: XCTestCase {
         XCTAssertTrue(predicate(), file: file, line: line)
     }
 
+    func testReplaceButtonKeepsPanelClosedWhenWebKitAddsAParagraphTerminator() async throws {
+        let (preferences, cleanup) = preferences(actions: [action("d")])
+        defer { cleanup() }
+        let board = NSPasteboard.withUniqueName()
+        defer { board.releaseGlobally() }
+        let state = AIShortcutChatState()
+        let destination = RecordingDestination()
+        destination.webParagraph = true
+        let runtime = AIShortcutRuntime(credentialForAction: { _ in "synthetic" }, prepareInput: { _ in
+            AIShortcutPreparedInput(prompt: "Original", visibleText: destination.text, selection: destination)
+        }, reply: { _, _, _ in
+            AIActionReply(text: "Resposta final", modelID: nil, effort: nil)
+        }, sourceApplication: { nil }, pasteboard: board, presentsWindows: false, registersShortcuts: false)
+        let controller = AIShortcutController(settings: SettingsService(), preferences: preferences, chatState: state, runtime: runtime)
+        defer { controller.stop() }
+        controller.runShortcut(actionID: "d")
+        try await waitUntil { state.canReplace && !state.isSending }
+        state.onReplace()
+        try await waitUntil { !state.isSending }
+        XCTAssertEqual(destination.edits, ["Resposta final"])
+        XCTAssertEqual(board.string(forType: .string), "Resposta final")
+        XCTAssertNil(state.error)
+        XCTAssertFalse(state.hasSession)
+    }
+
     func testOptionDSendAppliesCompletedFollowUpOnlyOnceAndCloses() async throws {
         let (preferences, cleanup) = preferences(actions: [action("d")])
         defer { cleanup() }
@@ -351,5 +376,11 @@ final class RecordingDestination: AIShortcutTextDestination {
     var restores = 0
     var edits: [String] = []
     func restoreFocus() async throws { restores += 1 }
-    func replace(with replacement: String) async throws { edits.append(replacement) }
+    var webParagraph = false
+    func replace(with replacement: String) async throws {
+        edits.append(replacement)
+        if webParagraph {
+            try await AISelectedText.confirmEdit(expected: replacement, original: text, isWebEditor: true) { replacement + "\n" }
+        }
+    }
 }
