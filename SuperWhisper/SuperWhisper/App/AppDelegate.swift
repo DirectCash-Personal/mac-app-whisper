@@ -272,7 +272,7 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMenuDele
         [.banner, .list]
     }
 
-    @objc private func startDictationFromMenu() {
+    @MainActor @objc private func startDictationFromMenu() {
         handleHotkeyPressed()
     }
 
@@ -352,7 +352,7 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMenuDele
 
     // MARK: - Hotkey Logic
 
-    private func handleHotkeyPressed() {
+    @MainActor private func handleHotkeyPressed() {
         guard let appState = appState else { return }
 
         // H3: Debounce rapid hotkey presses
@@ -375,7 +375,7 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMenuDele
         }
     }
 
-    private func startRecording() {
+    @MainActor private func startRecording() {
         startRecording(destination: pasteService?.captureDestination())
     }
 

@@ -3,6 +3,39 @@ import XCTest
 @testable import SuperWhisper
 
 final class AIShortcutSelectionTests: XCTestCase {
+    @MainActor func testConfirmationWaitsForWebEditorToSettleWithoutReapplying() async throws {
+        var snapshots: [String?] = ["antes original depois", nil, "antes  depois", "antes novo\r\ntexto depois"]
+        try await AISelectedText.confirmEdit(expected: "antes novo\ntexto depois", original: "antes original depois") { snapshots.removeFirst() }
+        XCTAssertTrue(snapshots.isEmpty)
+    }
+
+    @MainActor func testUnrelatedEditIsNeverConfirmed() async {
+        do {
+            try await AISelectedText.confirmEdit(expected: "antes novo depois", original: "antes original depois") { "outra coisa" }
+            XCTFail("Não confirmar outro texto")
+        } catch AISelectionError.unconfirmed {} catch { XCTFail(error.localizedDescription) }
+    }
+
+    @MainActor func testAXTimeoutStillRequiresConfirmationButDefiniteFailureStops() async throws {
+        XCTAssertNoThrow(try AISelectedText.checkDispatch(.cannotComplete))
+        XCTAssertThrowsError(try AISelectedText.checkDispatch(.attributeUnsupported))
+        try await AISelectedText.confirmEdit(expected: "novo texto", original: "anterior") { "novo\u{00A0}texto" }
+    }
+
+    func testDelayedDictationCannotPasteIntoAnotherResponderAtDispatch() {
+        var editor = AISelectedTextReplacementCapabilities(
+            hasWindow: true, isSecure: false, hasAcceptedTextRole: true, hasOriginalValue: true,
+            hasNumericSelectionRange: true, hasTextMarkerRange: true, hasTextMarkerContext: false,
+            hasEditableAncestor: true, selectedTextIsWritable: true, valueIsWritable: true,
+            isBrowserWebElement: true, hasChildren: true, hasNativePasteCommand: true, isDictation: true
+        )
+        XCTAssertEqual(AISelectedTextReplacementStrategy.choose(for: editor), .unavailable)
+        editor.supportsReplaceRange = true
+        XCTAssertEqual(AISelectedTextReplacementStrategy.choose(for: editor), .replaceRange)
+        editor.supportsTextOperation = true
+        XCTAssertEqual(AISelectedTextReplacementStrategy.choose(for: editor), .textOperation)
+    }
+
     func testMarkerSelectionInEditableWebContentUsesNativePasteWithoutValueOrNumericRange() {
         let capabilities = AISelectedTextReplacementCapabilities(
             hasWindow: true,
@@ -98,6 +131,16 @@ final class AIShortcutSelectionTests: XCTestCase {
         )
 
         XCTAssertEqual(AISelectedTextReplacementStrategy.choose(for: capabilities), .nativeRangePaste)
+    }
+
+    func testReadOnlyNumericControlDoesNotBorrowTheApplicationPasteCommand() {
+        let capabilities = AISelectedTextReplacementCapabilities(
+            hasWindow: true, isSecure: false, hasAcceptedTextRole: true, hasOriginalValue: true,
+            hasNumericSelectionRange: true, hasTextMarkerRange: false, hasTextMarkerContext: false,
+            hasEditableAncestor: false, selectedTextIsWritable: false, valueIsWritable: false,
+            isBrowserWebElement: true, hasChildren: true
+        )
+        XCTAssertEqual(AISelectedTextReplacementStrategy.choose(for: capabilities), .unavailable)
     }
 
     func testNativeTextControlUsesSelectedTextSetter() {
