@@ -39,6 +39,7 @@ final class AIShortcutController: NSObject, NSWindowDelegate {
     private var conversation: AIShortcutChatConversation?
     private var capturedSelection: (any AIShortcutTextDestination)?
     private var generatedText: String?
+    private var applyWhenComplete = false
 
     init(settings: SettingsService, preferences: AIShortcutPreferences = .shared,
          chatState: AIShortcutChatState? = nil, runtime: AIShortcutRuntime? = nil) {
@@ -249,6 +250,7 @@ final class AIShortcutController: NSObject, NSWindowDelegate {
         chatState.selectableModels = []
         capturedSelection = nil
         generatedText = nil
+        applyWhenComplete = false
         chatState.endStream()
         chatState.turns = []
         chatState.modelSummary = ""
@@ -260,6 +262,18 @@ final class AIShortcutController: NSObject, NSWindowDelegate {
         chatState.showsSettingsAction = false
         chatState.canRetry = false
         chatState.canReplace = false
+    }
+
+    func handlePanelReturn() -> Bool {
+        guard chatState.appliesOnSend else { return false }
+        if chatState.canSend {
+            submitFollowUp()
+        } else if executionTask != nil, chatState.isSending, replacementTask == nil,
+                  chatState.draft.isEmpty, capturedSelection != nil {
+            // Remember one press while streaming, never insert a partial response.
+            applyWhenComplete = true
+        }
+        return true
     }
 
     private func submitFollowUp() {
@@ -347,6 +361,7 @@ final class AIShortcutController: NSObject, NSWindowDelegate {
             guard let self else { return }
             defer {
                 if self.conversation?.transcript.id == request.sessionID {
+                    self.applyWhenComplete = false
                     self.executionTask = nil
                     self.chatState.isSending = false
                     self.updateRegenerationAvailability()
@@ -395,7 +410,7 @@ final class AIShortcutController: NSObject, NSWindowDelegate {
                 } else {
                     self.chatState.replacementUnavailableReason = "O aplicativo não permite editar esta seleção pelo atalho. Use Copiar."
                 }
-                let applyFollowUp = self.chatState.appliesOnSend && !firstTurn && !request.regenerating
+                let applyFollowUp = self.chatState.appliesOnSend && (self.applyWhenComplete || (!firstTurn && !request.regenerating))
                 if applyFollowUp || (firstTurn && action.outputMode == "replace") {
                     await self.replaceResult(restoreSourceFocus: applyFollowUp)
                 } else {
@@ -441,6 +456,7 @@ final class AIShortcutController: NSObject, NSWindowDelegate {
         if chatState.appliesOnSend {
             capturedSelection = nil
             chatState.appliesOnSend = false
+            applyWhenComplete = false
             chatState.canReplace = false
             chatState.replacementUnavailableReason = "Abra o atalho novamente com o texto selecionado."
             replacementTask?.cancel()
@@ -483,6 +499,7 @@ final class AIShortcutController: NSObject, NSWindowDelegate {
 
     private func makePanel() {
         let panel = AIShortcutResultPanel(chatFrame: NSRect(x: 0, y: 0, width: 680, height: 560))
+        panel.returnAction = { [weak self] in self?.handlePanelReturn() ?? false }
         panel.closeAction = { [weak self] in self?.closePanel() }
         panel.copyAction = { [weak self] in
             guard let self, !self.chatState.isSending else { return }
@@ -564,9 +581,24 @@ final class AIShortcutController: NSObject, NSWindowDelegate {
             try Task.checkCancellation()
             guard conversation?.transcript.id == sessionID, self.capturedSelection != nil else { return }
             if generatedText != capturedSelection.text {
-                try await capturedSelection.replace(with: generatedText)
+                if restoreSourceFocus && chatState.appliesOnSend {
+                    try await capturedSelection.replaceFromPanel(with: generatedText)
+                } else {
+                    try await capturedSelection.replace(with: generatedText)
+                }
             }
+            guard conversation?.transcript.id == sessionID, !Task.isCancelled else { return }
             closePanel()
+        } catch AISelectionError.unconfirmed where chatState.appliesOnSend {
+            guard !Task.isCancelled, conversation?.transcript.id == sessionID else { return }
+            // Dispatch happened. Never refocus a retry button over the destination
+            // or encourage repeating a possibly successful edit.
+            closePanel()
+            Self.timingLog.notice("Edição enviada ao editor sem confirmação de leitura")
+            if runtime.presentsWindows {
+                DictationCompletionService.completed(message: "Confira a edição no campo de origem. A resposta foi copiada.",
+                    notificationEnabled: settings.showNotification, soundEnabled: false)
+            }
         } catch {
             guard !Task.isCancelled, conversation?.transcript.id == sessionID else { return }
             chatState.error = error.localizedDescription
@@ -582,6 +614,13 @@ protocol AIShortcutTextDestination {
     var canReplace: Bool { get }
     func restoreFocus() async throws
     func replace(with replacement: String) async throws
+    func replaceFromPanel(with replacement: String) async throws
+}
+
+extension AIShortcutTextDestination {
+    func replaceFromPanel(with replacement: String) async throws {
+        try await replace(with: replacement)
+    }
 }
 
 @MainActor
@@ -710,12 +749,22 @@ final class AIShortcutResultPanel: NSPanel {
         self.init(contentRect: chatFrame, styleMask: [.borderless, .resizable], backing: .buffered, defer: false)
     }
 
+    var returnAction: (() -> Bool)?
     var closeAction: (() -> Void)?
     var copyAction: (() -> Void)?
     override var canBecomeKey: Bool { true }
     override var canBecomeMain: Bool { false }
 
+    static func isPlainReturn(keyCode: UInt16, flags: NSEvent.ModifierFlags, composing: Bool) -> Bool {
+        (keyCode == 36 || keyCode == 76) && !composing
+            && flags.intersection([.shift, .option, .command, .control]).isEmpty
+    }
+
     override func sendEvent(_ event: NSEvent) {
+        if event.type == .keyDown, Self.isPlainReturn(keyCode: event.keyCode, flags: event.modifierFlags,
+            composing: (firstResponder as? NSTextView)?.hasMarkedText() == true) {
+            if event.isARepeat || returnAction?() == true { return }
+        }
         if event.type == .keyDown, event.keyCode == 53 {
             closeAction?()
             return
@@ -821,6 +870,7 @@ struct AISelectedTextReplacementCapabilities {
     var isKnownPlainWebControl = false
     let hasChildren: Bool
     var hasNativePasteCommand = true
+    var preferEditorSelection = false
     var isDictation = false
     var supportsTextOperation = false
     var supportsReplaceRange = false
@@ -852,6 +902,12 @@ enum AISelectedTextReplacementStrategy: Equatable {
         let anchored = hasNumericAnchor || (capabilities.hasTextMarkerContext && capabilities.hasEditableAncestor)
         if editable && anchored {
             if capabilities.hasTextMarkerRange && capabilities.supportsTextOperation { return .textOperation }
+            // Chromium can report fewer UTF-16 positions than its document has
+            // when blank paragraphs are present. Paste into the real selection.
+            if capabilities.preferEditorSelection && !capabilities.isDictation && hasNumericAnchor
+                && capabilities.isBrowserWebElement && !capabilities.isKnownPlainWebControl {
+                return capabilities.hasNativePasteCommand ? .nativeRangePaste : .unavailable
+            }
             if capabilities.supportsReplaceRange && hasNumericAnchor { return .replaceRange }
         }
         // No app-wide Paste for a delayed transcript, even if the menu is enabled.
@@ -1109,7 +1165,7 @@ struct AISelectedText: AIShortcutTextDestination {
         return ["input", "textarea"].contains(htmlTag.lowercased())
     }
 
-    private func replacementStrategy(for element: AXUIElement, isWebEditor: Bool) -> AISelectedTextReplacementStrategy {
+    private func replacementStrategy(for element: AXUIElement, isWebEditor: Bool, preferEditorSelection: Bool = false) -> AISelectedTextReplacementStrategy {
         let role = Self.attribute(kAXRoleAttribute, of: element) as? String
         let children = Self.attribute(kAXChildrenAttribute, of: element) as? [AXUIElement]
         var capabilities = AISelectedTextReplacementCapabilities(
@@ -1127,7 +1183,7 @@ struct AISelectedText: AIShortcutTextDestination {
             isKnownPlainWebControl: Self.isKnownPlainWebControl(element),
             // Unknown children are not proof that replacing the entire value is safe.
             hasChildren: children?.isEmpty != true,
-            hasNativePasteCommand: false, isDictation: isDictation
+            hasNativePasteCommand: false, preferEditorSelection: preferEditorSelection, isDictation: isDictation
         )
         var names: CFArray?
         if AXUIElementCopyParameterizedAttributeNames(element, &names) == .success,
@@ -1255,6 +1311,14 @@ struct AISelectedText: AIShortcutTextDestination {
             if application.isActive, let focused = Self.focusedElement(), CFEqual(focusedAtCapture, focused) { break }
             try await Task.sleep(nanoseconds: 20_000_000)
         }
+        // After activation the editor can regain focus before its selection and
+        // value are published. Retry only reads, never repeat a write.
+        for _ in 0..<12 {
+            try Task.checkCancellation()
+            guard application.isActive, let focused = Self.focusedElement(), CFEqual(focused, focusedAtCapture) else { break }
+            if (try? validateTarget(element)) != nil { return }
+            try await Task.sleep(for: .milliseconds(25))
+        }
         // Re-focusing an already focused Chrome field can reset a partial selection.
         if let focused = Self.focusedElement(), CFEqual(focusedAtCapture, focused) {
             try await restoreSelectionIfCollapsed(in: element)
@@ -1329,11 +1393,19 @@ struct AISelectedText: AIShortcutTextDestination {
         }
     }
 
+    func replaceFromPanel(with replacement: String) async throws {
+        try await replace(with: replacement, preferEditorSelection: true)
+    }
+
     func replace(with replacement: String) async throws {
+        try await replace(with: replacement, preferEditorSelection: false)
+    }
+
+    private func replace(with replacement: String, preferEditorSelection: Bool) async throws {
         guard AXIsProcessTrusted() else { throw AISelectionError.accessibility }
         guard let element else { throw AISelectionError.pasteUnavailable }
         let isWebEditor = Self.isWebContent(element)
-        let strategy = replacementStrategy(for: element, isWebEditor: isWebEditor)
+        let strategy = replacementStrategy(for: element, isWebEditor: isWebEditor, preferEditorSelection: preferEditorSelection)
         guard strategy != .unavailable else { throw AISelectionError.pasteUnavailable }
         try Task.checkCancellation()
         try validateTarget(element)
@@ -1431,6 +1503,8 @@ struct AISelectedText: AIShortcutTextDestination {
                 throw AISelectionError.pasteUnavailable
             }
             try validateTarget(element)
+            guard application.isActive, let current = Self.focusedElement(), CFEqual(current, focusedAtCapture),
+                  NSPasteboard.general.string(forType: .string) == replacement else { throw AISelectionError.selectionChanged }
             try Self.checkDispatch(AXUIElementPerformAction(paste, kAXPressAction as CFString))
             try await waitForConfirmation()
         }

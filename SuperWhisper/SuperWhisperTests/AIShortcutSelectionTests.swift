@@ -61,6 +61,21 @@ final class AIShortcutSelectionTests: XCTestCase {
         XCTAssertEqual(AISelectedTextReplacementStrategy.choose(for: editor), .textOperation)
     }
 
+    func testRichWebSelectionPrefersPasteOverLossyNumericRange() {
+        var editor = AISelectedTextReplacementCapabilities(
+            hasWindow: true, isSecure: false, hasAcceptedTextRole: true, hasOriginalValue: true,
+            hasNumericSelectionRange: true, hasTextMarkerRange: true, hasTextMarkerContext: false,
+            hasEditableAncestor: true, selectedTextIsWritable: true, valueIsWritable: true,
+            isBrowserWebElement: true, hasChildren: true, hasNativePasteCommand: true,
+            preferEditorSelection: true, supportsReplaceRange: true
+        )
+        XCTAssertEqual(AISelectedTextReplacementStrategy.choose(for: editor), .nativeRangePaste)
+        editor.hasNativePasteCommand = false
+        XCTAssertEqual(AISelectedTextReplacementStrategy.choose(for: editor), .unavailable)
+        editor.isDictation = true
+        XCTAssertEqual(AISelectedTextReplacementStrategy.choose(for: editor), .replaceRange)
+    }
+
     func testMarkerSelectionInEditableWebContentUsesNativePasteWithoutValueOrNumericRange() {
         let capabilities = AISelectedTextReplacementCapabilities(
             hasWindow: true,

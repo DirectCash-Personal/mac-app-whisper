@@ -276,7 +276,7 @@ struct AIShortcutChatView: View {
                     Button("Enviar", action: state.onSend)
                         .buttonStyle(.borderedProminent)
                         .disabled(!state.canSend)
-                        .help(state.appliesOnSend ? "Aplicar a resposta e copiar. Com uma instrução, revisar antes de aplicar." : "Return envia. Shift+Return insere uma nova linha.")
+                        .help(state.appliesOnSend ? "Enter aplica e copia. Shift+Enter insere uma nova linha." : "Return envia. Shift+Return insere uma nova linha.")
                 }
                 .controlSize(.small)
             }
@@ -493,8 +493,8 @@ private final class AIShortcutQuestionTextView: NSTextView {
     }
 
     override func keyDown(with event: NSEvent) {
-        if (event.keyCode == 36 || event.keyCode == 76),
-           !event.modifierFlags.contains(.shift), !hasMarkedText() {
+        if AIShortcutResultPanel.isPlainReturn(keyCode: event.keyCode, flags: event.modifierFlags,
+                                               composing: hasMarkedText()) {
             onSubmit()
             return
         }
