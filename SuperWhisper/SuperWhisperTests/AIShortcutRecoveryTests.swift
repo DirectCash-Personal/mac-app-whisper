@@ -1,3 +1,4 @@
+import AppKit
 import XCTest
 import Carbon.HIToolbox
 @testable import SuperWhisper
@@ -25,6 +26,88 @@ final class AIShortcutRecoveryTests: XCTestCase {
             try await Task.sleep(nanoseconds: 1_000_000)
         }
         XCTAssertTrue(predicate(), file: file, line: line)
+    }
+
+    func testOptionDSendAppliesCompletedFollowUpOnlyOnceAndCloses() async throws {
+        let (preferences, cleanup) = preferences(actions: [action("d")])
+        defer { cleanup() }
+        let state = AIShortcutChatState()
+        let destination = RecordingDestination()
+        let board = NSPasteboard.withUniqueName()
+        defer { board.releaseGlobally() }
+        var replies = ["Prévia", "Resposta final"]
+        let runtime = AIShortcutRuntime(credentialForAction: { _ in "synthetic" }, prepareInput: { _ in
+            AIShortcutPreparedInput(prompt: "Original", visibleText: destination.text, selection: destination)
+        }, reply: { _, _, onDelta in
+            onDelta("Trecho")
+            return AIActionReply(text: replies.removeFirst(), modelID: nil, effort: nil)
+        }, sourceApplication: { nil }, pasteboard: board, presentsWindows: false, registersShortcuts: false)
+        let controller = AIShortcutController(settings: SettingsService(), preferences: preferences, chatState: state, runtime: runtime)
+        defer { controller.stop() }
+        controller.runShortcut(actionID: "d")
+        try await waitUntil { !state.isSending }
+        XCTAssertTrue(state.canSend)
+        XCTAssertTrue(destination.edits.isEmpty)
+        XCTAssertEqual(board.string(forType: .string), "Prévia")
+        state.draft = "Mais direto"
+        state.onSend()
+        state.onSend()
+        try await waitUntil { !state.isSending }
+        XCTAssertEqual(destination.edits, ["Resposta final"])
+        XCTAssertEqual(destination.restores, 1)
+        XCTAssertEqual(board.string(forType: .string), "Resposta final")
+        XCTAssertFalse(state.hasSession)
+    }
+
+    func testOptionDSendWithoutDraftUsesPreviewAndKeepsItOnFailedEdit() async throws {
+        let (preferences, cleanup) = preferences(actions: [action("d")])
+        defer { cleanup() }
+        let board = NSPasteboard.withUniqueName()
+        defer { board.releaseGlobally() }
+        let state = AIShortcutChatState()
+        let destination = FailingDestination()
+        var requests = 0
+        let runtime = AIShortcutRuntime(credentialForAction: { _ in "synthetic" }, prepareInput: { _ in
+            AIShortcutPreparedInput(prompt: "Original", visibleText: destination.text, selection: destination)
+        }, reply: { _, _, _ in
+            requests += 1
+            return AIActionReply(text: "Revisão", modelID: nil, effort: nil)
+        }, sourceApplication: { nil }, pasteboard: board, presentsWindows: false, registersShortcuts: false)
+        let controller = AIShortcutController(settings: SettingsService(), preferences: preferences, chatState: state, runtime: runtime)
+        defer { controller.stop() }
+        controller.runShortcut(actionID: "d")
+        try await waitUntil { state.canSend }
+        board.clearContents()
+        state.onSend()
+        try await waitUntil { !state.isSending }
+        XCTAssertEqual(requests, 1)
+        XCTAssertEqual(destination.attempts, 1)
+        XCTAssertEqual(board.string(forType: .string), "Revisão")
+        XCTAssertNotNil(state.error)
+        XCTAssertTrue(state.hasSession)
+    }
+
+    func testOptionDUnchangedAnswerClosesWithoutRewritingTheSelection() async throws {
+        let (preferences, cleanup) = preferences(actions: [action("d")])
+        defer { cleanup() }
+        let board = NSPasteboard.withUniqueName()
+        defer { board.releaseGlobally() }
+        let state = AIShortcutChatState()
+        let destination = RecordingDestination()
+        let runtime = AIShortcutRuntime(credentialForAction: { _ in "synthetic" }, prepareInput: { _ in
+            AIShortcutPreparedInput(prompt: "Original", visibleText: destination.text, selection: destination)
+        }, reply: { _, _, _ in
+            AIActionReply(text: destination.text, modelID: nil, effort: nil)
+        }, sourceApplication: { nil }, pasteboard: board, presentsWindows: false, registersShortcuts: false)
+        let controller = AIShortcutController(settings: SettingsService(), preferences: preferences, chatState: state, runtime: runtime)
+        defer { controller.stop() }
+        controller.runShortcut(actionID: "d")
+        try await waitUntil { state.canSend }
+        state.onSend()
+        try await waitUntil { !state.isSending }
+        XCTAssertEqual(board.string(forType: .string), destination.text)
+        XCTAssertTrue(destination.edits.isEmpty)
+        XCTAssertFalse(state.hasSession)
     }
 
     func testLivePreviewArrivesBeforeCompletionAndRetryDoesNotSendPartialHistory() async throws {
@@ -225,4 +308,14 @@ private final class FailingDestination: AIShortcutTextDestination {
         attempts += 1
         throw AISelectionError.selectionChanged
     }
+}
+
+@MainActor
+final class RecordingDestination: AIShortcutTextDestination {
+    let text = "original"
+    let canReplace = true
+    var restores = 0
+    var edits: [String] = []
+    func restoreFocus() async throws { restores += 1 }
+    func replace(with replacement: String) async throws { edits.append(replacement) }
 }

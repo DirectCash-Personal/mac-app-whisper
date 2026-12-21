@@ -42,6 +42,7 @@ final class AIShortcutChatState: ObservableObject {
     @Published var requestError: String?
     @Published var showsSettingsAction = false
     @Published var error: String?
+    @Published var appliesOnSend = false
     @Published var canReplace = false
     @Published var canRetry = false
     @Published var canRegenerate = false
@@ -98,7 +99,9 @@ final class AIShortcutChatState: ObservableObject {
     }
 
     var canSend: Bool {
-        hasSession && !isSending && !canRetry && !draft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+        guard hasSession, !isSending, !canRetry else { return false }
+        if !draft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty { return true }
+        return appliesOnSend && partialResponse.isEmpty && turns.last?.role == "assistant"
     }
 }
 
@@ -236,7 +239,7 @@ struct AIShortcutChatView: View {
             Divider().overlay(Color.white.opacity(0.08))
 
             VStack(spacing: 10) {
-                AIShortcutChatInput(text: $state.draft, isSending: state.isSending, isEnabled: state.hasSession) {
+                AIShortcutChatInput(text: $state.draft, isSending: state.isSending, isEnabled: state.hasSession && !(state.appliesOnSend && state.isSending)) {
                     guard state.canSend else { return }
                     state.onSend()
                 }
@@ -273,7 +276,7 @@ struct AIShortcutChatView: View {
                     Button("Enviar", action: state.onSend)
                         .buttonStyle(.borderedProminent)
                         .disabled(!state.canSend)
-                        .help("Return envia. Shift+Return insere uma nova linha.")
+                        .help(state.appliesOnSend ? "Aplicar a resposta e copiar. Com uma instrução, revisar antes de aplicar." : "Return envia. Shift+Return insere uma nova linha.")
                 }
                 .controlSize(.small)
             }
