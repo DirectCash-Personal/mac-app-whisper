@@ -9,6 +9,31 @@ final class AIShortcutSelectionTests: XCTestCase {
         XCTAssertTrue(snapshots.isEmpty)
     }
 
+    @MainActor func testWebKitAddsAParagraphTerminatorWhenReplacingTheSelection() async throws {
+        try await AISelectedText.confirmEdit(expected: "Resposta final", original: "texto de teste", isWebEditor: true) {
+            "Resposta final\n"
+        }
+    }
+
+    @MainActor func testEmptyComposerConsumesItsPlaceholderLineBreakOnDictation() async throws {
+        try await AISelectedText.confirmEdit(expected: "Primeiro\nSegundo\n", original: "\n", isWebEditor: true) {
+            "Primeiro\nSegundo"
+        }
+    }
+
+    func testParagraphConfirmationRejectsUnchangedDraftAndOtherDifferences() {
+        let web = AISelectedText.EditConfirmation(expected: "Primeiro\nSegundo", original: "\n", isWebEditor: true)
+        XCTAssertFalse(web.matches("\n"))
+        XCTAssertFalse(web.matches("PrimeiroSegundo"))
+        XCTAssertFalse(web.matches("Primeiro\nSegundo "))
+        XCTAssertFalse(web.matches("Primeiro\nSegundo\n\n"))
+        XCTAssertFalse(web.matches("Primeiro\nSegundoPrimeiro\nSegundo"))
+        let unchanged = AISelectedText.EditConfirmation(expected: "texto", original: "texto\n", isWebEditor: true)
+        XCTAssertFalse(unchanged.matches("texto\n"))
+        let native = AISelectedText.EditConfirmation(expected: "texto", original: "outro", isWebEditor: false)
+        XCTAssertFalse(native.matches("texto\n"))
+    }
+
     @MainActor func testUnrelatedEditIsNeverConfirmed() async {
         do {
             try await AISelectedText.confirmEdit(expected: "antes novo depois", original: "antes original depois") { "outra coisa" }

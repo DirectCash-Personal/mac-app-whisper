@@ -1109,7 +1109,7 @@ struct AISelectedText: AIShortcutTextDestination {
         return ["input", "textarea"].contains(htmlTag.lowercased())
     }
 
-    private func replacementStrategy(for element: AXUIElement) -> AISelectedTextReplacementStrategy {
+    private func replacementStrategy(for element: AXUIElement, isWebEditor: Bool) -> AISelectedTextReplacementStrategy {
         let role = Self.attribute(kAXRoleAttribute, of: element) as? String
         let children = Self.attribute(kAXChildrenAttribute, of: element) as? [AXUIElement]
         var capabilities = AISelectedTextReplacementCapabilities(
@@ -1123,7 +1123,7 @@ struct AISelectedText: AIShortcutTextDestination {
             hasEditableAncestor: editableAncestor != nil,
             selectedTextIsWritable: Self.isWritable(kAXSelectedTextAttribute, of: element),
             valueIsWritable: Self.isWritable(kAXValueAttribute, of: element),
-            isBrowserWebElement: Self.isWebContent(element),
+            isBrowserWebElement: isWebEditor,
             isKnownPlainWebControl: Self.isKnownPlainWebControl(element),
             // Unknown children are not proof that replacing the entire value is safe.
             hasChildren: children?.isEmpty != true,
@@ -1143,7 +1143,7 @@ struct AISelectedText: AIShortcutTextDestination {
 
     var canReplace: Bool {
         guard let element else { return false }
-        return replacementStrategy(for: element) != .unavailable
+        return replacementStrategy(for: element, isWebEditor: Self.isWebContent(element)) != .unavailable
     }
 
     private func validateStableTargetForSelectionRestore(_ element: AXUIElement) throws {
@@ -1332,7 +1332,8 @@ struct AISelectedText: AIShortcutTextDestination {
     func replace(with replacement: String) async throws {
         guard AXIsProcessTrusted() else { throw AISelectionError.accessibility }
         guard let element else { throw AISelectionError.pasteUnavailable }
-        let strategy = replacementStrategy(for: element)
+        let isWebEditor = Self.isWebContent(element)
+        let strategy = replacementStrategy(for: element, isWebEditor: isWebEditor)
         guard strategy != .unavailable else { throw AISelectionError.pasteUnavailable }
         try Task.checkCancellation()
         try validateTarget(element)
@@ -1346,7 +1347,7 @@ struct AISelectedText: AIShortcutTextDestination {
             }
             try Self.checkDispatch(AXUIElementSetAttributeValue(element, kAXSelectedTextAttribute as CFString,
                                                                replacement as CFString))
-            try await Self.confirmEdit(expected: expected, original: originalValue) {
+            try await Self.confirmEdit(expected: expected, original: originalValue, isWebEditor: isWebEditor) {
                 Self.attribute(kAXValueAttribute, of: element) as? String
             }
         case .fullValue:
@@ -1356,7 +1357,7 @@ struct AISelectedText: AIShortcutTextDestination {
             }
             try Self.checkDispatch(AXUIElementSetAttributeValue(element, kAXValueAttribute as CFString,
                                                                expected as CFString))
-            try await Self.confirmEdit(expected: expected, original: originalValue) {
+            try await Self.confirmEdit(expected: expected, original: originalValue, isWebEditor: isWebEditor) {
                 Self.attribute(kAXValueAttribute, of: element) as? String
             }
         case .textOperation, .replaceRange:
@@ -1380,12 +1381,12 @@ struct AISelectedText: AIShortcutTextDestination {
             var result: CFTypeRef?
             try Self.checkDispatch(AXUIElementCopyParameterizedAttributeValue(element, operation as CFString, parameters, &result))
             if let originalValue, let expected = expectedValue(afterReplacingWith: replacement) {
-                try await Self.confirmEdit(expected: expected, original: originalValue) {
+                try await Self.confirmEdit(expected: expected, original: originalValue, isWebEditor: isWebEditor) {
                     Self.attribute(kAXValueAttribute, of: element) as? String
                 }
             } else if let markerContext, let editableAncestor {
                 try await Self.confirmEdit(expected: markerContext.replacingSelection(with: replacement),
-                                           original: markerContext.originalText) {
+                                           original: markerContext.originalText, isWebEditor: isWebEditor) {
                     Self.accessibleText(in: editableAncestor)
                 }
             } else { throw AISelectionError.unconfirmed }
@@ -1393,7 +1394,7 @@ struct AISelectedText: AIShortcutTextDestination {
             guard let originalValue, let expected = expectedValue(afterReplacingWith: replacement),
                   expected != originalValue else { throw AISelectionError.selectionChanged }
             try await nativePaste(replacement, into: element) {
-                try await Self.confirmEdit(expected: expected, original: originalValue) {
+                try await Self.confirmEdit(expected: expected, original: originalValue, isWebEditor: isWebEditor) {
                     Self.attribute(kAXValueAttribute, of: element) as? String
                 }
             }
@@ -1402,7 +1403,7 @@ struct AISelectedText: AIShortcutTextDestination {
             let expected = markerContext.replacingSelection(with: replacement)
             guard expected != markerContext.originalText else { return }
             try await nativePaste(replacement, into: element) {
-                try await Self.confirmEdit(expected: expected, original: markerContext.originalText) {
+                try await Self.confirmEdit(expected: expected, original: markerContext.originalText, isWebEditor: isWebEditor) {
                     Self.accessibleText(in: editableAncestor)
                 }
             }
@@ -1460,17 +1461,34 @@ struct AISelectedText: AIShortcutTextDestination {
         guard status == .success || status == .cannotComplete else { throw AISelectionError.pasteUnavailable }
     }
 
-    // A paste may first delete the selection, rebuild a web node or normalize
-    // line endings. Observe the same editor, never dispatch a second edit.
-    static func confirmEdit(expected: String, original: String, readValue: () -> String?) async throws {
-        func normalized(_ value: String) -> String {
-            value.replacingOccurrences(of: "\r\n", with: "\n").replacingOccurrences(of: "\u{00A0}", with: " ")
+    struct EditConfirmation {
+        let expected: String
+        let original: String
+        let isWebEditor: Bool
+
+        func matches(_ current: String) -> Bool {
+            guard current != original else { return false }
+            if current == expected { return true }
+            func normalized(_ value: String) -> String {
+                value.replacingOccurrences(of: "\r\n", with: "\n").replacingOccurrences(of: "\u{00A0}", with: " ")
+            }
+            let actual = normalized(current)
+            let wanted = normalized(expected)
+            if actual == wanted { return true }
+            // Only after dispatch: a web paragraph can expose one extra LF or
+            // consume the placeholder LF of an empty composer on first input.
+            guard isWebEditor, !actual.isEmpty, !wanted.isEmpty else { return false }
+            return actual == wanted + "\n" || (normalized(original).hasSuffix("\n") && wanted == actual + "\n")
         }
-        let normalizedExpected = normalized(expected)
+    }
+
+    // Observe the same editor through transient accessibility updates. Never paste twice.
+    static func confirmEdit(expected: String, original: String, isWebEditor: Bool = false,
+                            readValue: () -> String?) async throws {
+        let confirmation = EditConfirmation(expected: expected, original: original, isWebEditor: isWebEditor)
         for attempt in 0...30 {
             try Task.checkCancellation()
-            if let current = readValue(),
-               current == expected || (current != original && normalized(current) == normalizedExpected) { return }
+            if let current = readValue(), confirmation.matches(current) { return }
             if attempt < 30 { try await Task.sleep(for: .milliseconds(40)) }
         }
         throw AISelectionError.unconfirmed
