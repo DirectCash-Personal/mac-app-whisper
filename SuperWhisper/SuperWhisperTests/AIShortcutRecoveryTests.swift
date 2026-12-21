@@ -53,6 +53,70 @@ final class AIShortcutRecoveryTests: XCTestCase {
         XCTAssertFalse(state.hasSession)
     }
 
+    func testPanelHandlesReturnAndKeypadEnterWithoutTakingShiftOrComposition() {
+        for key: UInt16 in [36, 76] {
+            XCTAssertTrue(AIShortcutResultPanel.isPlainReturn(keyCode: key, flags: [.numericPad], composing: false))
+            XCTAssertFalse(AIShortcutResultPanel.isPlainReturn(keyCode: key, flags: [.shift], composing: false))
+            XCTAssertFalse(AIShortcutResultPanel.isPlainReturn(keyCode: key, flags: [.command], composing: false))
+            XCTAssertFalse(AIShortcutResultPanel.isPlainReturn(keyCode: key, flags: [], composing: true))
+        }
+        XCTAssertFalse(AIShortcutResultPanel.isPlainReturn(keyCode: 53, flags: [], composing: false))
+    }
+
+    func testReturnDuringStreamingAppliesOnlyTheFinishedReplyOnce() async throws {
+        let (preferences, cleanup) = preferences(actions: [action("d")])
+        defer { cleanup() }
+        let board = NSPasteboard.withUniqueName()
+        defer { board.releaseGlobally() }
+        let state = AIShortcutChatState()
+        let destination = RecordingDestination()
+        var pending: CheckedContinuation<AIActionReply, Error>?
+        let runtime = AIShortcutRuntime(credentialForAction: { _ in "synthetic" }, prepareInput: { _ in
+            AIShortcutPreparedInput(prompt: "Original", visibleText: destination.text, selection: destination)
+        }, reply: { _, _, onDelta in
+            onDelta("Parcial")
+            return try await withCheckedThrowingContinuation { pending = $0 }
+        }, sourceApplication: { nil }, pasteboard: board, presentsWindows: false, registersShortcuts: false)
+        let controller = AIShortcutController(settings: SettingsService(), preferences: preferences, chatState: state, runtime: runtime)
+        defer { controller.stop() }
+        controller.runShortcut(actionID: "d")
+        try await waitUntil { pending != nil }
+        XCTAssertTrue(controller.handlePanelReturn())
+        XCTAssertTrue(controller.handlePanelReturn())
+        XCTAssertTrue(destination.edits.isEmpty)
+        XCTAssertNil(board.string(forType: .string))
+        pending?.resume(returning: AIActionReply(text: "Uma linha\n\nOutra linha", modelID: nil, effort: nil))
+        try await waitUntil { !state.isSending }
+        XCTAssertEqual(destination.edits, ["Uma linha\n\nOutra linha"])
+        XCTAssertEqual(destination.restores, 1)
+        XCTAssertFalse(state.hasSession)
+        XCTAssertFalse(controller.handlePanelReturn())
+    }
+
+    func testOptionDDoesNotReactivatePanelAfterUnconfirmedDispatch() async throws {
+        let (preferences, cleanup) = preferences(actions: [action("d")])
+        defer { cleanup() }
+        let board = NSPasteboard.withUniqueName()
+        defer { board.releaseGlobally() }
+        let state = AIShortcutChatState()
+        let destination = RecordingDestination()
+        destination.unconfirmedAfterWrite = true
+        let runtime = AIShortcutRuntime(credentialForAction: { _ in "synthetic" }, prepareInput: { _ in
+            AIShortcutPreparedInput(prompt: "Original", visibleText: destination.text, selection: destination)
+        }, reply: { _, _, _ in
+            AIActionReply(text: "Resposta completa", modelID: nil, effort: nil)
+        }, sourceApplication: { nil }, pasteboard: board, presentsWindows: false, registersShortcuts: false)
+        let controller = AIShortcutController(settings: SettingsService(), preferences: preferences, chatState: state, runtime: runtime)
+        defer { controller.stop() }
+        controller.runShortcut(actionID: "d")
+        try await waitUntil { state.canSend }
+        state.onSend()
+        try await waitUntil { !state.isSending }
+        XCTAssertEqual(destination.edits, ["Resposta completa"])
+        XCTAssertFalse(state.hasSession)
+        XCTAssertEqual(board.string(forType: .string), "Resposta completa")
+    }
+
     func testOptionDSendAppliesCompletedFollowUpOnlyOnceAndCloses() async throws {
         let (preferences, cleanup) = preferences(actions: [action("d")])
         defer { cleanup() }
@@ -377,8 +441,10 @@ final class RecordingDestination: AIShortcutTextDestination {
     var edits: [String] = []
     func restoreFocus() async throws { restores += 1 }
     var webParagraph = false
+    var unconfirmedAfterWrite = false
     func replace(with replacement: String) async throws {
         edits.append(replacement)
+        if unconfirmedAfterWrite { throw AISelectionError.unconfirmed }
         if webParagraph {
             try await AISelectedText.confirmEdit(expected: replacement, original: text, isWebEditor: true) { replacement + "\n" }
         }
