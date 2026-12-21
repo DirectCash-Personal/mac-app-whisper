@@ -436,7 +436,16 @@ final class AIShortcutController: NSObject, NSWindowDelegate {
     }
 
     private func showOpeningError(_ message: String, offersSettings: Bool) {
-        if conversation == nil { sourceApplication = runtime.sourceApplication() }
+        // Keep the draft and history, but a failed invocation must never arm
+        // Enviar (or a late reply) against the previous editor.
+        if chatState.appliesOnSend {
+            capturedSelection = nil
+            chatState.appliesOnSend = false
+            chatState.canReplace = false
+            chatState.replacementUnavailableReason = "Abra o atalho novamente com o texto selecionado."
+            replacementTask?.cancel()
+        }
+        sourceApplication = runtime.sourceApplication()
         chatState.error = message
         chatState.showsSettingsAction = offersSettings
         updateRegenerationAvailability()
@@ -553,7 +562,7 @@ final class AIShortcutController: NSObject, NSWindowDelegate {
                 try await capturedSelection.restoreFocus()
             }
             try Task.checkCancellation()
-            guard conversation?.transcript.id == sessionID else { return }
+            guard conversation?.transcript.id == sessionID, self.capturedSelection != nil else { return }
             if generatedText != capturedSelection.text {
                 try await capturedSelection.replace(with: generatedText)
             }
@@ -812,11 +821,16 @@ struct AISelectedTextReplacementCapabilities {
     var isKnownPlainWebControl = false
     let hasChildren: Bool
     var hasNativePasteCommand = true
+    var isDictation = false
+    var supportsTextOperation = false
+    var supportsReplaceRange = false
 }
 
 enum AISelectedTextReplacementStrategy: Equatable {
     case selectedText
     case fullValue
+    case textOperation
+    case replaceRange
     case nativeRangePaste
     case nativeMarkerPaste
     case unavailable
@@ -834,12 +848,19 @@ enum AISelectedTextReplacementStrategy: Equatable {
            !capabilities.isBrowserWebElement || capabilities.isKnownPlainWebControl {
             return .fullValue
         }
+        let editable = capabilities.hasEditableAncestor || capabilities.valueIsWritable || capabilities.selectedTextIsWritable
+        let anchored = hasNumericAnchor || (capabilities.hasTextMarkerContext && capabilities.hasEditableAncestor)
+        if editable && anchored {
+            if capabilities.hasTextMarkerRange && capabilities.supportsTextOperation { return .textOperation }
+            if capabilities.supportsReplaceRange && hasNumericAnchor { return .replaceRange }
+        }
+        // No app-wide Paste for a delayed transcript, even if the menu is enabled.
+        if capabilities.isDictation { return .unavailable }
         if capabilities.hasTextMarkerRange, capabilities.hasTextMarkerContext,
            capabilities.hasEditableAncestor, capabilities.hasNativePasteCommand {
             return .nativeMarkerPaste
         }
-        if hasNumericAnchor, capabilities.hasNativePasteCommand,
-           capabilities.hasEditableAncestor || capabilities.valueIsWritable || capabilities.selectedTextIsWritable {
+        if hasNumericAnchor, capabilities.hasNativePasteCommand, editable {
             return .nativeRangePaste
         }
         return .unavailable
@@ -916,6 +937,7 @@ struct AISelectedText: AIShortcutTextDestination {
     let originalValue: String?
     let editableAncestor: AXUIElement?
     let markerContext: AISelectedTextMarkerContext?
+    let isDictation: Bool
 
     static func attribute(_ name: String, of element: AXUIElement) -> CFTypeRef? {
         var result: CFTypeRef?
@@ -1059,7 +1081,7 @@ struct AISelectedText: AIShortcutTextDestination {
                                   focusedAtCapture: focusedElement,
                                   window: attribute(kAXWindowAttribute, of: source),
                                   originalValue: hasNumericAnchor ? originalValue : nil,
-                                  editableAncestor: editableAncestor, markerContext: context)
+                                  editableAncestor: editableAncestor, markerContext: context, isDictation: allowInsertionPoint)
         }
         throw AISelectionError.emptySelection
     }
@@ -1105,10 +1127,16 @@ struct AISelectedText: AIShortcutTextDestination {
             isKnownPlainWebControl: Self.isKnownPlainWebControl(element),
             // Unknown children are not proof that replacing the entire value is safe.
             hasChildren: children?.isEmpty != true,
-            hasNativePasteCommand: false
+            hasNativePasteCommand: false, isDictation: isDictation
         )
+        var names: CFArray?
+        if AXUIElementCopyParameterizedAttributeNames(element, &names) == .success,
+           let attributes = names as? [String] {
+            capabilities.supportsTextOperation = attributes.contains("AXTextOperation")
+            capabilities.supportsReplaceRange = attributes.contains("AXReplaceRangeWithText")
+        }
         let directStrategy = AISelectedTextReplacementStrategy.choose(for: capabilities)
-        if directStrategy != .unavailable { return directStrategy }
+        if directStrategy != .unavailable || isDictation { return directStrategy }
         capabilities.hasNativePasteCommand = nativePasteMenuItem() != nil
         return AISelectedTextReplacementStrategy.choose(for: capabilities)
     }
@@ -1331,6 +1359,36 @@ struct AISelectedText: AIShortcutTextDestination {
             try await Self.confirmEdit(expected: expected, original: originalValue) {
                 Self.attribute(kAXValueAttribute, of: element) as? String
             }
+        case .textOperation, .replaceRange:
+            let operation: String
+            let parameters: CFDictionary
+            if strategy == .textOperation {
+                guard let textMarkerRange,
+                      let current = Self.attribute(kAXSelectedTextMarkerRangeAttribute, of: element),
+                      AISelectedTextMarkerIdentity.matches(textMarkerRange, current) else {
+                    throw AISelectionError.selectionChanged
+                }
+                operation = "AXTextOperation"
+                parameters = ["AXTextOperationType": "TextOperationReplacePreserveCase",
+                              "AXTextOperationMarkerRanges": [textMarkerRange],
+                              "AXTextOperationReplacementString": replacement] as CFDictionary
+            } else {
+                guard let selectionRange else { throw AISelectionError.pasteUnavailable }
+                operation = "AXReplaceRangeWithText"
+                parameters = ["AXReplacementRange": selectionRange, "AXReplacementText": replacement as CFString] as CFDictionary
+            }
+            var result: CFTypeRef?
+            try Self.checkDispatch(AXUIElementCopyParameterizedAttributeValue(element, operation as CFString, parameters, &result))
+            if let originalValue, let expected = expectedValue(afterReplacingWith: replacement) {
+                try await Self.confirmEdit(expected: expected, original: originalValue) {
+                    Self.attribute(kAXValueAttribute, of: element) as? String
+                }
+            } else if let markerContext, let editableAncestor {
+                try await Self.confirmEdit(expected: markerContext.replacingSelection(with: replacement),
+                                           original: markerContext.originalText) {
+                    Self.accessibleText(in: editableAncestor)
+                }
+            } else { throw AISelectionError.unconfirmed }
         case .nativeRangePaste:
             guard let originalValue, let expected = expectedValue(afterReplacingWith: replacement),
                   expected != originalValue else { throw AISelectionError.selectionChanged }
@@ -1367,11 +1425,11 @@ struct AISelectedText: AIShortcutTextDestination {
         guard let paste = nativePasteMenuItem() else { throw AISelectionError.pasteUnavailable }
         try await AIShortcutPasteboard.withReplacement(replacement) {
             try Task.checkCancellation()
-            try validateTarget(element)
             guard Self.attribute(kAXEnabledAttribute, of: paste) as? Bool != false,
                   NSPasteboard.general.string(forType: .string) == replacement else {
                 throw AISelectionError.pasteUnavailable
             }
+            try validateTarget(element)
             try Self.checkDispatch(AXUIElementPerformAction(paste, kAXPressAction as CFString))
             try await waitForConfirmation()
         }

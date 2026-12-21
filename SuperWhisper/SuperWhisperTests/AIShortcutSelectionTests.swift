@@ -22,6 +22,20 @@ final class AIShortcutSelectionTests: XCTestCase {
         try await AISelectedText.confirmEdit(expected: "novo texto", original: "anterior") { "novo\u{00A0}texto" }
     }
 
+    func testDelayedDictationCannotPasteIntoAnotherResponderAtDispatch() {
+        var editor = AISelectedTextReplacementCapabilities(
+            hasWindow: true, isSecure: false, hasAcceptedTextRole: true, hasOriginalValue: true,
+            hasNumericSelectionRange: true, hasTextMarkerRange: true, hasTextMarkerContext: false,
+            hasEditableAncestor: true, selectedTextIsWritable: true, valueIsWritable: true,
+            isBrowserWebElement: true, hasChildren: true, hasNativePasteCommand: true, isDictation: true
+        )
+        XCTAssertEqual(AISelectedTextReplacementStrategy.choose(for: editor), .unavailable)
+        editor.supportsReplaceRange = true
+        XCTAssertEqual(AISelectedTextReplacementStrategy.choose(for: editor), .replaceRange)
+        editor.supportsTextOperation = true
+        XCTAssertEqual(AISelectedTextReplacementStrategy.choose(for: editor), .textOperation)
+    }
+
     func testMarkerSelectionInEditableWebContentUsesNativePasteWithoutValueOrNumericRange() {
         let capabilities = AISelectedTextReplacementCapabilities(
             hasWindow: true,

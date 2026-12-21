@@ -110,6 +110,40 @@ final class AIShortcutRecoveryTests: XCTestCase {
         XCTAssertFalse(state.hasSession)
     }
 
+    func testFailedOptionDOpeningDisarmsPreviousSelectionEvenForASubsequentFollowUp() async throws {
+        let (preferences, cleanup) = preferences(actions: [action("d")])
+        defer { cleanup() }
+        let board = NSPasteboard.withUniqueName()
+        defer { board.releaseGlobally() }
+        let state = AIShortcutChatState()
+        let destination = RecordingDestination()
+        var captureCount = 0
+        let runtime = AIShortcutRuntime(credentialForAction: { _ in "synthetic" }, prepareInput: { _ in
+            captureCount += 1
+            if captureCount > 1 { throw AISelectionError.emptySelection }
+            return AIShortcutPreparedInput(prompt: "Original", visibleText: destination.text, selection: destination)
+        }, reply: { _, _, _ in
+            AIActionReply(text: "Prévia", modelID: nil, effort: nil)
+        }, sourceApplication: { nil }, pasteboard: board, presentsWindows: false, registersShortcuts: false)
+        let controller = AIShortcutController(settings: SettingsService(), preferences: preferences, chatState: state, runtime: runtime)
+        defer { controller.stop() }
+        controller.runShortcut(actionID: "d")
+        try await waitUntil { state.canSend }
+        controller.runShortcut(actionID: "d")
+        XCTAssertNotNil(state.error)
+        XCTAssertFalse(state.canSend)
+        XCTAssertFalse(state.canReplace)
+        state.onSend()
+        try await waitUntil { !state.isSending }
+        XCTAssertTrue(destination.edits.isEmpty)
+        XCTAssertTrue(state.hasSession)
+        state.draft = "Pergunta"
+        state.onSend()
+        try await waitUntil { !state.isSending }
+        XCTAssertTrue(destination.edits.isEmpty)
+        XCTAssertEqual(destination.restores, 0)
+    }
+
     func testLivePreviewArrivesBeforeCompletionAndRetryDoesNotSendPartialHistory() async throws {
         let (preferences, cleanup) = preferences(actions: [action("stream")])
         defer { cleanup() }
