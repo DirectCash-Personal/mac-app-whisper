@@ -18,6 +18,7 @@ final class SettingsServiceTests: XCTestCase {
         defaults.removeObject(forKey: "SW_HotkeyModifiers")
         defaults.removeObject(forKey: "SW_VocabularyTerms")
         defaults.removeObject(forKey: "SW_MigratedToGptTranscribe")
+        defaults.removeObject(forKey: "SW_ShowMenuBarIcon")
         service = SettingsService()
     }
 
@@ -47,7 +48,19 @@ final class SettingsServiceTests: XCTestCase {
         XCTAssertEqual(service.hotkeyKeyCode, 2) // D key
     }
 
+    func testMenuBarIconIsVisibleByDefault() {
+        XCTAssertTrue(service.showMenuBarIcon)
+    }
+
     // MARK: - Persistence
+
+    func testHiddenMenuBarIconPersistsUntilReset() {
+        service.showMenuBarIcon = false
+        let newService = SettingsService()
+        XCTAssertFalse(newService.showMenuBarIcon)
+        newService.resetToDefaults()
+        XCTAssertTrue(SettingsService().showMenuBarIcon)
+    }
 
     func testModelPersistence() {
         service.selectedModel = .gpt4oTranscribe

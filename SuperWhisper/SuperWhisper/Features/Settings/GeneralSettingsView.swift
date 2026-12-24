@@ -240,6 +240,13 @@ struct GeneralSettingsView: View {
                             icon: "arrow.right.circle",
                             isOn: $settingsService.launchAtLogin
                         )
+
+                        ToggleRow(
+                            "Show icon in menu bar",
+                            description: "When hidden, dictation keeps working. Open SuperWhisper again (Spotlight or Finder) to get back here",
+                            icon: "menubar.rectangle",
+                            isOn: $settingsService.showMenuBarIcon
+                        )
                     }
                 }
 
