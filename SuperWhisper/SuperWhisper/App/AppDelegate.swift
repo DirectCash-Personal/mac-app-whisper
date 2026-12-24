@@ -2,8 +2,20 @@ import AppKit
 import SwiftUI
 import Carbon.HIToolbox
 import AVFoundation
+import Combine
 import Sparkle
 import UserNotifications
+
+private extension NSStatusItem {
+    /// AppKit erases the saved position when the icon is hidden; without it the icon comes back at the far left,
+    /// which a full menu bar hides. Write it back right after hiding.
+    func setVisibleKeepingPosition(_ visible: Bool) {
+        let positionKey = "NSStatusItem Preferred Position \(autosaveName ?? "Item-0")"
+        let savedPosition = UserDefaults.standard.object(forKey: positionKey)
+        isVisible = visible
+        if !visible, let savedPosition { UserDefaults.standard.set(savedPosition, forKey: positionKey) }
+    }
+}
 
 /// AppDelegate handles global hotkey registration, the floating overlay panel,
 /// and the menu bar status item. The app runs as a menu bar app (no dock icon).
@@ -25,6 +37,7 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMenuDele
     private var audioCompression: AudioCompressionService?
     private var pendingService: PendingTranscriptionService?
     private var statusItem: NSStatusItem?
+    private var menuBarIconSubscription: AnyCancellable?
     private var pendingMenuItem: NSMenuItem?
     private let microphoneGuardService = MicrophoneGuardService()
     private var microphoneGuardMenuItem: NSMenuItem?
@@ -214,6 +227,11 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMenuDele
         settingsItem.target = self
         menu.addItem(settingsItem)
 
+        let hideIconItem = NSMenuItem(title: "Hide Menu Bar Icon", action: #selector(hideMenuBarIcon), keyEquivalent: "")
+        hideIconItem.target = self
+        hideIconItem.toolTip = "Dictation keeps working. Open SuperWhisper again to show the settings"
+        menu.addItem(hideIconItem)
+
         menu.addItem(NSMenuItem.separator())
 
         let updateItem = NSMenuItem(title: "Check for Updates…", action: #selector(checkForUpdates), keyEquivalent: "u")
@@ -229,6 +247,20 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMenuDele
         menu.delegate = self
         statusItem?.menu = menu
         refreshMicrophoneGuardMenuItems()
+
+        menuBarIconSubscription = settingsService?.$showMenuBarIcon.removeDuplicates().sink { [weak self] visible in
+            self?.statusItem?.setVisibleKeepingPosition(visible)
+        }
+    }
+
+    @objc private func hideMenuBarIcon() {
+        settingsService?.showMenuBarIcon = false
+    }
+
+    /// Opening the app while it is already running shows the settings: the way back when the icon is hidden.
+    func applicationShouldHandleReopen(_ sender: NSApplication, hasVisibleWindows flag: Bool) -> Bool {
+        showSettings()
+        return false
     }
 
     func menuNeedsUpdate(_ menu: NSMenu) {

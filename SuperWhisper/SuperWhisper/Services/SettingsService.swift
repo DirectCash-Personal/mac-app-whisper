@@ -21,6 +21,7 @@ class SettingsService: ObservableObject {
         static let forceF5 = "SW_ForceF5DictationKey"
         static let customShortcutEnabled = "SW_CustomShortcutEnabled"
         static let launchAtLogin = "SW_LaunchAtLogin"
+        static let showMenuBarIcon = "SW_ShowMenuBarIcon"
         static let apiKey = "SW_APIKey_Encoded"
         static let vocabularyTerms = "SW_VocabularyTerms"
         static let migratedToGptTranscribe = "SW_MigratedToGptTranscribe"
@@ -61,6 +62,11 @@ class SettingsService: ObservableObject {
             defaults.set(launchAtLogin, forKey: Keys.launchAtLogin)
             updateLoginItem()
         }
+    }
+
+    /// Only the icon: hotkeys, dictation and the microphone guard keep running while it is hidden.
+    @Published var showMenuBarIcon: Bool {
+        didSet { defaults.set(showMenuBarIcon, forKey: Keys.showMenuBarIcon) }
     }
 
     /// Comma-separated terms sent as `keywords` (gpt-transcribe) or as the prompt hint (older models).
@@ -141,6 +147,9 @@ class SettingsService: ObservableObject {
         }
         self.launchAtLogin = defaults.bool(forKey: Keys.launchAtLogin)
 
+        // Default: menu bar icon visible
+        self.showMenuBarIcon = defaults.object(forKey: Keys.showMenuBarIcon) as? Bool ?? true
+
         // Apply launch-at-login state on init
         updateLoginItem()
     }
@@ -193,6 +202,7 @@ class SettingsService: ObservableObject {
         forceF5DictationKey = true
         customShortcutEnabled = true
         launchAtLogin = true
+        showMenuBarIcon = true
     }
 
     // MARK: - Launch at Login (SMAppService)
